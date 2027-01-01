@@ -60,37 +60,46 @@ class DOM(HTMLParser):
         if self._text_cache: self._text_cache.clear()
         self.nodes[self.stack[-1]]['children'].append(value)
     def _merge_children(self, children, results):
-        if not children:
-            return deque()
+        n = len(children)
+        if n == 0:
+            return ''
+        if n == 1:
+            c = children[0]
+            return results.pop(c) if isinstance(c, int) else c.strip()
         items = [results.pop(c) if isinstance(c, int) else c for c in children]
         best = -1
         best_len = -1
+        long_str = -1
+        long_len = 63
         for k, item in enumerate(items):
-            if isinstance(item, deque) and len(item) > best_len:
-                best = k
-                best_len = len(item)
+            if isinstance(item, deque):
+                if len(item) > best_len:
+                    best = k
+                    best_len = len(item)
+            elif len(item) > long_len:
+                long_str = k
+                long_len = len(item)
         if best < 0:
-            dq = deque()
-            for k, item in enumerate(items):
-                if k:
-                    dq.append('\n')
-                dq.append(item)
+            if long_str < 0 or n > 8:
+                return '\n'.join(items).strip()
+            best = long_str
+            dq = deque([items[best]])
         else:
             dq = items[best]
-            for k in range(best - 1, -1, -1):
-                dq.appendleft('\n')
-                item = items[k]
-                if isinstance(item, deque):
-                    dq.extendleft(reversed(item))
-                else:
-                    dq.appendleft(item)
-            for k in range(best + 1, len(items)):
-                dq.append('\n')
-                item = items[k]
-                if isinstance(item, deque):
-                    dq.extend(item)
-                else:
-                    dq.append(item)
+        for k in range(best - 1, -1, -1):
+            dq.appendleft('\n')
+            item = items[k]
+            if isinstance(item, deque):
+                dq.extendleft(reversed(item))
+            else:
+                dq.appendleft(item)
+        for k in range(best + 1, n):
+            dq.append('\n')
+            item = items[k]
+            if isinstance(item, deque):
+                dq.extend(item)
+            else:
+                dq.append(item)
         while dq:
             s = dq[0].lstrip()
             if s:
@@ -103,7 +112,7 @@ class DOM(HTMLParser):
                 dq[-1] = s
                 break
             dq.pop()
-        return dq
+        return dq if dq else ''
     def _collect_texts(self, roots, limit=None):
         cache = self._text_cache
         wanted = set(roots)
@@ -123,33 +132,35 @@ class DOM(HTMLParser):
             while stack:
                 cur, done = stack.pop()
                 if done:
-                    dq = self._merge_children(self.nodes[cur]['children'], results)
-                    if not dq:
+                    val = self._merge_children(self.nodes[cur]['children'], results)
+                    if not val:
                         cache[cur] = ''
                     if cur in wanted and cur not in out:
-                        if limit is None:
-                            out[cur] = ''.join(dq)
+                        if isinstance(val, str):
+                            out[cur] = val if limit is None else val[:limit]
+                        elif limit is None:
+                            out[cur] = ''.join(val)
                         else:
                             parts = []
                             total = 0
-                            for piece in dq:
+                            for piece in val:
                                 if total + len(piece) >= limit:
                                     parts.append(piece[:limit - total])
                                     break
                                 parts.append(piece)
                                 total += len(piece)
                             out[cur] = ''.join(parts)
-                    results[cur] = dq
+                    results[cur] = val
                     continue
                 if cur in cache:
-                    results[cur] = deque()
+                    results[cur] = ''
                     if cur in wanted:
                         out[cur] = ''
                     continue
                 node = self.nodes[cur]
                 if node['tag'] in self.EXCLUDE:
                     cache[cur] = ''
-                    results[cur] = deque()
+                    results[cur] = ''
                     if cur in wanted:
                         out[cur] = ''
                     continue
@@ -204,24 +215,34 @@ class DOM(HTMLParser):
 
 MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
 
-BLOCK = re.compile(
-    r'^(?:'
-    r'当前环境异常(?:[，,]\s*完成验证后(?:即可继续访问)?)?'
+_LEAD_NOTICE = (
+    r'(?:'
+    r'当前环境异常'
     r'|完成验证后(?:即可继续访问)?'
     r'|请在微信客户端打开(?:链接)?'
-    r'|访问过于频繁(?:[，,]\s*请稍后再试)?'
+    r'|访问过于频繁'
     r'|该内容已被(?:发布者)?删除'
-    r'|该文章为付费内容(?:[，,]\s*(?:付费后可(?:阅读|查看)全文|试读后可购买|请付费后查看))?'
+    r'|该文章为付费内容'
     r'|此?内容因违规无法查看'
     r'|请登录后查看(?:全文)?'
-    r')[。！!？?.]*$'
+    r')'
+)
+_FOLLOW_NOTICE = (
+    rf'(?:{_LEAD_NOTICE}|请稍后再试|付费后可(?:阅读|查看)全文|试读后可购买|请付费后查看|即可继续访问)'
+)
+_NOTICE_SEP = r'[\s，,。！!？?、；;：:·\-—]+'
+BLOCK = re.compile(
+    rf'^{_LEAD_NOTICE}(?:{_NOTICE_SEP}{_FOLLOW_NOTICE})*[\s，,。！!？?.]*$'
 )
 ERROR_CONTAINER_BLOCK = re.compile(
     r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|'
     r'该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
     r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
 )
-ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错(?:[，,]\s*请稍后再试)?)[。！!？?.]*$')
+_ERROR_LEAD = r'(?:链接已过期|系统出错)'
+ERROR_PAGE_ONLY = re.compile(
+    rf'^{_ERROR_LEAD}(?:{_NOTICE_SEP}(?:{_ERROR_LEAD}|{_FOLLOW_NOTICE}))*[\s，,。！!？?.]*$'
+)
 META_AREA_RE = re.compile(r'(?:^|_|-)(?:meta|author|profile|copyright|publish|time|account)(?:$|_|-)', re.I)
 LINE_SEPS = '\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029'
 INLINE_TAGS = {
@@ -251,87 +272,88 @@ def _script_text(dom):
 
 def _is_blocked(dom, title, msg_title):
     for t in (title, msg_title):
-        t = (t or '').strip()
+        t = ' '.join((t or '').split())
         if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
             return True
-    buf = []
-    # Flags captured for current line buffer: (in_err, in_title, in_header, in_quote, in_js, in_sem, in_meta)
-    line_flags = (False, False, False, False, False, False, False)
-    has_js_body = False
-    has_sem_body = False
-    non_quote_js = False
-    non_quote_sem = False
-    non_quote_plain = False
-    quote_blocks = []
+    body_buf = []
+    body_line_flags = (False, 0, False)  # (in_quote, body_root, in_meta)
+    err_buf = []
+    title_buf = []
+    non_quote_prose_roots = set()
+    quote_block_roots = []
     visible_count = 0
     first_visible = ''
     blocked = False
 
-    def flush():
-        nonlocal line_flags, non_quote_js, non_quote_sem, non_quote_plain, visible_count, first_visible, blocked
-        if not buf:
+    def flush_body():
+        nonlocal body_line_flags, visible_count, first_visible, blocked
+        if not body_buf:
             return
-        text = ''.join(buf).strip()
-        buf.clear()
-        l_err, l_title, l_header, l_quote, l_js, l_sem, l_meta = line_flags
-        line_flags = (False, False, False, False, False, False, False)
+        text = ''.join(body_buf).strip()
+        body_buf.clear()
+        l_quote, l_root, l_meta = body_line_flags
+        body_line_flags = (False, 0, False)
         if not text:
-            return
-        if l_err and ERROR_CONTAINER_BLOCK.search(text):
-            blocked = True
-            return
-        if l_title and (BLOCK.match(text) or ERROR_PAGE_ONLY.match(text)):
-            blocked = True
-            return
-        if l_header:
             return
         visible_count += 1
         if visible_count == 1:
             first_visible = text
         if l_quote:
             if BLOCK.match(text):
-                quote_blocks.append((l_js, l_sem))
+                quote_block_roots.append(l_root)
         else:
             if BLOCK.match(text):
                 blocked = True
                 return
-            if l_js:
-                non_quote_js = True
-            if l_sem:
-                non_quote_sem = True
-            if not l_title and not l_meta:
-                non_quote_plain = True
+            if not l_meta:
+                non_quote_prose_roots.add(l_root)
 
-    # Stack tuple: (cur, closing, flags_tuple, in_pre, boundary_flush)
-    init_flags = (False, False, False, False, False, False, False)
-    stack = [(0, False, init_flags, False, False)]
+    # Stack entry: (cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root)
+    stack = [(0, False, False, False, False, False, False, 0, False, False, False)]
     while stack and not blocked:
-        cur, closing, flags, in_pre, bflush = stack.pop()
+        cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root = stack.pop()
         if closing is None:
-            if in_pre:
-                for part in cur.splitlines(keepends=True):
-                    piece = part.rstrip(LINE_SEPS)
-                    has_nl = len(piece) != len(part)
-                    if piece:
-                        if not buf:
-                            line_flags = flags
-                        buf.append(piece)
-                    if has_nl:
-                        flush()
-                        if blocked:
-                            break
-            else:
-                if '\n' in cur or '\r' in cur:
-                    cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
-                if cur:
-                    if not buf:
-                        line_flags = flags
-                    buf.append(cur)
+            collapsed = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ') if ('\n' in cur or '\r' in cur) else cur
+            if in_err:
+                err_buf.append(cur if in_pre else collapsed)
+            if in_title:
+                title_buf.append(collapsed)
+            if not in_header and not in_title:
+                if in_pre:
+                    for part in cur.splitlines(keepends=True):
+                        piece = part.rstrip(LINE_SEPS)
+                        has_nl = len(piece) != len(part)
+                        if piece:
+                            if not body_buf:
+                                body_line_flags = (in_quote, body_root, in_meta)
+                            body_buf.append(piece)
+                        if has_nl:
+                            flush_body()
+                            if blocked:
+                                break
+                elif collapsed:
+                    if not body_buf:
+                        body_line_flags = (in_quote, body_root, in_meta)
+                    body_buf.append(collapsed)
             continue
         tag = dom.nodes[cur]['tag']
         if closing:
-            if bflush or tag not in INLINE_TAGS:
-                flush()
+            if tag not in INLINE_TAGS:
+                if in_err:
+                    err_buf.append('\n')
+                if in_title:
+                    title_buf.append(' ')
+                if not in_header and not in_title:
+                    flush_body()
+            if is_err_root:
+                if ERROR_CONTAINER_BLOCK.search(''.join(err_buf)):
+                    blocked = True
+                err_buf.clear()
+            if is_title_root:
+                full_title = ' '.join(''.join(title_buf).split())
+                title_buf.clear()
+                if full_title and (BLOCK.match(full_title) or ERROR_PAGE_ONLY.match(full_title)):
+                    blocked = True
             continue
         if tag in TITLE_EXCLUDE:
             continue
@@ -340,56 +362,50 @@ def _is_blocked(dom, title, msg_title):
         cls_raw = attrs.get('class') or ''
         classes = cls_raw.split() if cls_raw else ()
         if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
-            val = (attrs.get('content') or '').strip()
+            val = ' '.join((attrs.get('content') or '').split())
             if val and (BLOCK.match(val) or ERROR_PAGE_ONLY.match(val)):
                 return True
         is_err = node_id == 'js_global_error_msg' or any(
             c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes
         )
         is_title = tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes
-        is_js = node_id in ('js_content', 'js_panel_like_title')
-        is_sem = tag in ('article', 'main')
         is_meta = bool((node_id and META_AREA_RE.search(node_id)) or any(META_AREA_RE.search(c) for c in classes))
-        in_err, in_title, in_header, in_quote, in_js, in_sem, in_meta = flags
-        if is_js and not in_header:
-            has_js_body = True
-        if is_sem and not in_header:
-            has_sem_body = True
-        child_flags = (
-            in_err or is_err,
-            in_title or is_title,
-            in_header or tag == 'header',
-            in_quote or tag == 'blockquote',
-            in_js or is_js,
-            in_sem or is_sem,
-            in_meta or is_meta,
-        )
+        child_err_root = is_err and not in_err
+        child_title_root = is_title and not in_title
+        child_err = in_err or is_err
+        child_title = in_title or is_title
+        child_header = in_header or tag == 'header'
+        child_quote = in_quote or tag == 'blockquote'
         child_pre = in_pre or tag == 'pre'
-        child_bflush = (is_err and not in_err) or (is_title and not in_title)
-        if child_bflush or tag not in INLINE_TAGS:
-            flush()
-            if blocked:
-                return True
-        stack.append((cur, True, child_flags, child_pre, child_bflush))
+        child_meta = in_meta or is_meta
+        child_root = body_root
+        if not child_header:
+            if node_id in ('js_content', 'js_panel_like_title'):
+                child_root = cur
+            elif tag in ('article', 'main') and (body_root == 0 or dom.nodes[body_root]['attrs'].get('id') not in ('js_content', 'js_panel_like_title')):
+                child_root = cur
+        if tag not in INLINE_TAGS:
+            if in_err:
+                err_buf.append('\n')
+            if in_title:
+                title_buf.append(' ')
+            if not in_header and not in_title:
+                flush_body()
+                if blocked:
+                    return True
+        if child_err_root:
+            err_buf.clear()
+        if child_title_root:
+            title_buf.clear()
+        stack.append((cur, True, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, child_err_root, child_title_root))
         for child in reversed(dom.nodes[cur]['children']):
-            stack.append((child, False, child_flags, child_pre, False) if isinstance(child, int)
-                         else (child, None, child_flags, child_pre, False))
-    flush()
+            stack.append((child, False, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, False, False) if isinstance(child, int)
+                         else (child, None, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, False, False))
+    flush_body()
     if blocked:
         return True
-    for q_js, q_sem in quote_blocks:
-        if q_js:
-            has_prose = non_quote_js
-        elif q_sem:
-            has_prose = non_quote_sem
-        elif has_js_body:
-            has_prose = non_quote_js
-        elif has_sem_body:
-            has_prose = non_quote_sem
-        else:
-            has_prose = non_quote_plain
-        if not has_prose:
-            return True
+    if any(q_root not in non_quote_prose_roots for q_root in quote_block_roots):
+        return True
     return visible_count == 1 and bool(ERROR_PAGE_ONLY.match(first_visible))
 
 def model_runner(prompt, timeout=55, images=None):
