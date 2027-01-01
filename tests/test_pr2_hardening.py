@@ -104,7 +104,7 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
         self.assertEqual(res["content_status"], "text_complete")
 
     def test_wide_js_content_tracemalloc_peak_bounded(self):
-        # S5: 4,000 <p> leaves inside #js_content must avoid per-leaf deque overhead.
+        # S5 + Z2: 4,000 <p> leaves inside #js_content must avoid per-leaf deque overhead and duplicate anchor passes.
         doc = '<div id="js_content">' + "<p>这是一段正文</p>" * 4000 + "</div>"
         reader.extract_page(doc, allow_model=False)
         tracemalloc.start()
@@ -115,7 +115,16 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual(res["content_status"], "text_complete")
         self.assertEqual(res["text"].count("这是一段正文"), 4000)
-        self.assertLessEqual(peak, 3_500_000)
+        self.assertLessEqual(peak, 2_700_000)
+
+    def test_shared_deep_ancestors_with_many_sibling_anchors_stay_linear(self):
+        # Z2: N nested <div>s containing N sibling #js_content anchors must run in single-pass O(N).
+        n = 1000
+        doc = "<div>" * n + '<div id="js_content">甲</div>' * n + "</div>" * n
+        res = reader.extract_page(doc, allow_model=False)
+        self.assertEqual(res["content_status"], "text_complete")
+        self.assertEqual(res["text"].count("甲"), n)
+        self.assertEqual(len(res["text"]), n * 2 - 1)
 
     def test_malformed_media_url_preserves_readable_text(self):
         html_doc = '<div id="js_content">正常正文<mp-common-videosnap data-url="https://["></mp-common-videosnap></div>'
@@ -293,6 +302,9 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<h1 id="activity-name">系统出错？<br>三步帮你修复</h1><div id="js_content">排查流程</div>',
             '<div id="js_content"><p>请登录后查看全文。这句话经常出现在网页里。</p></div>',
             '<div id="js_content">系统出错？三步帮你修复</div>',
+            '<div id="js_content">系统出错<br>三步帮你修复</div>',
+            '<p>相关推荐</p><div id="js_content">系统出错<br>三步帮你修复</div>',
+            '<script>content_noencode="<div id=js_content>系统出错<br>三步帮你修复</div>";</script>',
             '<script>content_noencode="<div id=js_content><p>这篇文章解释了“该文章为付费内容”的含义。</p></div>";</script>',
             '<script>content_noencode="<span>提示：</span><span id=js_content>这篇文章解释了“该文章为付费内容”的含义。</span>";</script>',
         ]
@@ -322,6 +334,18 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<blockquote>相关推荐</blockquote><div id="js_content">系统出错</div>',
             '<div id="js_content">链接已过期</div><blockquote>相关推荐</blockquote>',
             '<p>相关推荐</p><div id="js_content">系统出错</div>',
+            '<div id="js_content">系统出错<br>请稍后再试</div>',
+            '<p>相关推荐</p><div id="js_content">系统出错<br>请稍后再试</div>',
+            '<div id="js_content">链接已过期<br>请稍后再试</div>',
+            '<p>相关推荐</p><div id="js_content">链接已过期<br>请稍后再试</div>',
+            '<div id="js_content">系统出错<br>链接已过期</div>',
+            '<p>相关推荐</p><div id="js_content">系统出错<br>链接已过期</div>',
+            '<div id="js_content">系统出错：<br>请稍后再试</div>',
+            '<pre>提示：<span id="js_content">系统出错\n请稍后再试</span>相关推荐</pre>',
+            '<script>content_noencode="系统出错<br>请稍后再试";</script>',
+            '<script>content_noencode="<p>相关推荐</p><div id=js_content>系统出错<br>请稍后再试</div>";</script>',
+            '<script>content_noencode="<div id=js_content>链接已过期<br>请稍后再试</div>";</script>',
+            '<script>content_noencode="<div id=js_content>系统出错<br>链接已过期</div>";</script>',
             '<pre>提示：<span id="js_content">该文章为付费内容\n系统出错</span></pre>',
             '<script>content_noencode="<span>提示：</span><span id=js_content>该文章为付费内容</span>";</script>',
             '<script>content_noencode="<span id=js_content>该文章为付费内容</span><span>相关推荐</span>";</script>',
