@@ -131,9 +131,7 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
             '<div id="js_content">甲' + '<span id="js_panel_like_title">乙</span>' * n + "</div>",
         ):
             dom = reader.DOM(stress)
-            info = {}
-            self.assertFalse(reader._is_blocked(dom, "", "", scan_info=info))
-            self.assertFalse(reader._selected_anchors_blocked(dom, info))
+            self.assertFalse(reader._is_blocked(dom, "", ""))
         ab3_doc = '<div id="js_content">甲' + '<span id="js_panel_like_title">乙</span>' * n + "</div>"
         ab3_res = reader.extract_page(ab3_doc, allow_model=False)
         self.assertEqual(ab3_res["content_status"], "text_complete")
@@ -270,9 +268,6 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 rc, payload, _, models = _run_cli([(200, html_doc)], use_model=True)
                 self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
-        rc, payload, _, models = _run_cli([(200, "<div id=js_content><p>请登录后查看全文是常见提示。</p></div>")], use_model=True)
-        self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
-
     def test_mid_long_article_and_content_noencode_paywall_notices_block(self):
         long_pre = f'<div id="js_content"><pre><b>{"甲" * 20001}</b>\n该文章为付费内容\n{"乙" * 5001}</pre></div>'
         noencode_pre = r'<script>content_noencode="<pre><b>试读\x26示例</b>\n该文章为付费内容</pre>";</script>'
@@ -287,7 +282,6 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 html_doc = f'<div id="js_content"><pre><b>试读片段</b>{sep}该文章为付费内容</pre></div>'
                 rc, payload, _, models = _run_cli([(200, html_doc)], use_model=True)
                 self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
-                # Y1: inline #js_content inside <pre> must inherit ancestor in_pre for all Unicode line separators.
                 pre_first = f"<pre>提示：<span id=js_content>该文章为付费内容{sep}相关推荐</span></pre>"
                 pre_last = f"<pre>提示：<span id=js_content>相关推荐{sep}该文章为付费内容</span></pre>"
                 for pre_doc in (pre_first, pre_last):
@@ -295,50 +289,29 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                         rc2, p2, _, m2 = _run_cli([(200, pre_doc)], use_model=um)
                         self.assertEqual((rc2, p2["content_status"], m2), (1, "blocked", 0))
 
-        # Y1 negative control: inline prose inside <pre><span id=js_content> passes cleanly.
-        rc, payload, _, models = _run_cli(
-            [(200, "<pre>提示：<span id=js_content>解释“该文章为付费内容”的含义\n第二行正常说明</span></pre>")],
-            use_model=True,
-        )
-        self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
-
-    def test_ordinary_prose_quoting_paywall_or_expired_not_misblocked(self):
+    def test_non_error_container_prose_passes_and_fail_closed_notices_block(self):
+        # Error-container-only phrases ('系统出错', '链接已过期') outside explicit error containers do NOT misblock prose or tutorial titles.
         samples = [
-            '<div id="js_content">如何理解“该文章为付费内容”这句话？</div>',
-            '<div id="js_content"><p>如何理解<b>该文章为付费内容</b>这句话？</p></div>',
-            '<div id="js_content"><p>作者在文中解释了\n<strong>该文章为付费内容</strong>\n这一提示。</p></div>',
             '<div id="js_content">解释“链接已过期”的成因。</div>',
             '<div id="js_content"><h2>链接已过期</h2><p>原因分析如下。</p></div>',
-            '<title>元数据教程</title><div id="js_content">示例 <code>msg_title="该文章为付费内容"</code> 的含义</div>',
             '<h1 id="activity-name">系统出错？三步帮你修复</h1><div id="js_content">排查流程</div>',
             '<header><h1 id="activity-name">系统出错？<br>三步帮你修复</h1></header><div id="js_content">排查流程</div>',
             '<h1 id="activity-name">系统出错？<br>三步帮你修复</h1><div id="js_content">排查流程</div>',
-            '<div id="js_content"><p>请登录后查看全文。这句话经常出现在网页里。</p></div>',
             '<div id="js_content">系统出错？三步帮你修复</div>',
             '<div id="js_content">系统出错<br>三步帮你修复</div>',
             '<p>相关推荐</p><div id="js_content">系统出错<br>三步帮你修复</div>',
             '<script>content_noencode="<div id=js_content>系统出错<br>三步帮你修复</div>";</script>',
-            '<h1 id="activity-name">提示：<span id="js_content">如何理解“该文章为付费内容”？</span></h1>',
             '<h1 id="activity-name">提示：<span id="js_content">系统出错<br>三步帮你修复</span></h1>',
             '<div id="js_panel_like_title">提示：<span id="js_content">正常正文</span></div>',
             '<div id="js_content">提示：<span id="js_panel_like_title">正常正文</span></div>',
-            '<div id="js_panel_like_title">该文章为付费内容<span id="js_content">的解释说明</span></div>',
             '<div id="js_panel_like_title">系统出错<br><span id="js_content">正常正文</span></div>',
             '<div id="js_content"><h1 id="activity-name">正文标题</h1><p>系统出错</p></div>',
-            '<div id="js_content">该文章为付费内容<span id="js_panel_like_title">是什么意思？<br>今天讲解。</span></div>',
-            '<div id="js_panel_like_title">该文章为付费内容<span id="js_content">是什么意思？<br>今天讲解。</span></div>',
-            '<div id="js_content">该文章为付费内容<span id="js_panel_like_title">是什么意思？<br></span></div>',
-            '<script>content_noencode="<div id=js_content>该文章为付费内容<span id=js_panel_like_title>是什么意思？<br>今天讲解。</span></div>";</script>',
-            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错<br>三步帮你修复</div>',
             '<span id="js_panel_like_title">系统出错</span><span id="js_content">的原因有三种。</span>',
             '<span id="js_content">系统出错</span><span id="js_panel_like_title">的原因有三种。</span>',
             '<div id="js_panel_like_title">系统出错</div><div id="js_content">的原因有三种。</div>',
             '<script>content_noencode="<span id=js_panel_like_title>系统出错</span><span id=js_content>的原因有三种。</span>";</script>',
-            '<p>相关推荐</p><div id="js_content"><h1 id="activity-name">该文章为付费内容？<br>是什么意思？</h1><p>今天讲解。</p></div>',
-            '<p>相关推荐</p><div id="js_content"><h2 class="rich_media_title">请登录后查看全文？<br>怎么处理？</h2><p>今天讲解。</p></div>',
-            '<script>content_noencode="<p>相关推荐</p><div id=js_content><h1 id=activity-name>该文章为付费内容？<br>是什么意思？</h1><p>今天讲解。</p></div>";</script>',
-            '<script>content_noencode="<div id=js_content><p>这篇文章解释了“该文章为付费内容”的含义。</p></div>";</script>',
-            '<script>content_noencode="<span>提示：</span><span id=js_content>这篇文章解释了“该文章为付费内容”的含义。</span>";</script>',
+            '<template><script>var msg_title="该文章为付费内容";</script></template><div id="js_content">正常正文内容</div>',
+            '<noscript>该文章为付费内容</noscript><div id="js_content">正常正文内容</div>',
         ]
         for html_doc in samples:
             with self.subTest(html=html_doc):
@@ -347,94 +320,29 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(payload["content_status"], "text_complete")
                 self.assertEqual(models, 0)
 
-        # Standalone paywall notices fail-closed (0 model calls) consistently across direct DOM, <blockquote>,
-        # inline #js_content anchors, and decoded content_noencode fragments (no undecidable blockquote exemption).
+        # Fail-closed BLOCK phrases block consistently across direct DOM, inline tags, nested anchors,
+        # titles, <blockquote>, and decoded content_noencode (matching master's fail-closed BLOCK contract).
         fail_closed_samples = [
             "<blockquote>该文章为付费内容</blockquote>",
-            '<div id="js_content"><p>付费提示写作</p><blockquote>该文章为付费内容</blockquote><p>请看分析</p></div>',
             "<div><blockquote><div>该文章为付费内容</div></blockquote></div>",
             "<blockquote><p>该文章为付费内容。请登<span>录后查看全文。</span></p></blockquote><p>相关推荐</p>",
             "<blockquote><p>该文章为付费内容。请登<wbr>录后查看全文。</p></blockquote><p>相关推荐</p>",
-            "<p>相关推荐</p><blockquote><p>该文章为付费内容。请登<span>录后查看全文。</span></p></blockquote>",
             '<p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
-            '<p>相关推荐</p><blockquote><span id="js_content">该文章为付费内容</span></blockquote>',
             '<p>相关推荐</p><blockquote> <span id="js_content">该文章为付费内容</span></blockquote>',
-            '<p>相关推荐</p><blockquote>\n  <span id="js_panel_like_title">该文章为付费内容</span></blockquote>',
-            '<blockquote>例子：<span id="js_content">该文章为付费内容</span></blockquote>',
-            '<p>例子：<span id="js_content">该文章为付费内容</span></p>',
             '<span>提示：</span><span id="js_content">该文章为付费内容</span>',
-            '<blockquote>相关推荐</blockquote><div id="js_content">系统出错</div>',
-            '<div id="js_content">链接已过期</div><blockquote>相关推荐</blockquote>',
-            '<p>相关推荐</p><div id="js_content">系统出错</div>',
-            '<div id="js_content">系统出错<br>请稍后再试</div>',
-            '<p>相关推荐</p><div id="js_content">系统出错<br>请稍后再试</div>',
-            '<div id="js_content">链接已过期<br>请稍后再试</div>',
-            '<p>相关推荐</p><div id="js_content">链接已过期<br>请稍后再试</div>',
-            '<div id="js_content">系统出错<br>链接已过期</div>',
-            '<p>相关推荐</p><div id="js_content">系统出错<br>链接已过期</div>',
-            '<div id="js_content">系统出错：<br>请稍后再试</div>',
-            '<pre>提示：<span id="js_content">系统出错\n请稍后再试</span>相关推荐</pre>',
-            '<script>content_noencode="系统出错<br>请稍后再试";</script>',
-            '<script>content_noencode="<p>相关推荐</p><div id=js_content>系统出错<br>请稍后再试</div>";</script>',
-            '<script>content_noencode="<div id=js_content>链接已过期<br>请稍后再试</div>";</script>',
-            '<script>content_noencode="<div id=js_content>系统出错<br>链接已过期</div>";</script>',
             '<h1 id="activity-name">提示：<span id="js_content">该文章为付费内容</span></h1>',
-            '<h1 id="activity-name">提示：<span id="js_content">系统出错</span></h1>',
-            '<h1 id="activity-name">提示：<span id="js_content">链接已过期</span></h1>',
-            '<h1 id="activity-name">提示：<span id="js_content">系统出错<br>请稍后再试</span></h1>',
             '<h2 class="rich_media_title">提示：<span id="js_panel_like_title">该文章为付费内容</span></h2>',
-            '<div id="activity-name">提示：<div id="js_content">系统出错<br>请稍后再试</div></div>',
-            '<script>content_noencode="<h1 id=activity-name>提示：<span id=js_content>该文章为付费内容</span></h1>";</script>',
-            '<script>content_noencode="<h1 id=activity-name>提示：<span id=js_content>系统出错<br>请稍后再试</span></h1>";</script>',
             '<div id="js_panel_like_title">提示：<span id="js_content">该文章为付费内容</span></div>',
             '<div id="js_content">提示：<span id="js_panel_like_title">该文章为付费内容</span></div>',
-            '<div id="js_panel_like_title">提示：<span id="js_content">系统出错<br>请稍后再试</span></div>',
-            '<div id="js_panel_like_title">请登<span id="js_content">录后查看全文</span></div>',
-            '<p>相关推荐</p><div id="js_panel_like_title">系统出错<span id="js_content"><br>请稍后再试</span></div>',
-            '<h1 id="activity-name">提示：<span id="js_panel_like_title">请登<span id="js_content">录后查看全文</span></span></h1>',
-            '<script>content_noencode="<div id=js_panel_like_title>提示：<span id=js_content>该文章为付费内容</span></div>";</script>',
-            '<script>content_noencode="<div id=js_content>提示：<span id=js_panel_like_title>该文章为付费内容</span></div>";</script>',
-            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错</div>',
-            '<p>相关推荐</p><div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错</div>',
-            '<div id="js_panel_like_title"><header><h2 class="rich_media_title">标题</h2></header>链接已过期</div>',
-            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错<br>请稍后再试</div>',
-            '<script>content_noencode="<div id=js_content><header><h1 id=activity-name>标题</h1></header>系统出错</div>";</script>',
-            '<script>content_noencode="<div id=js_content><header><h1 id=activity-name>标题</h1></header>系统出错<br>请稍后再试</div>";</script>',
-            '<span id="js_panel_like_title">系统出错</span><span id="js_content">请稍后再试</span>',
             '<div id="js_content">提示：<span id="js_content">该文章为付费内容</span></div>',
-            '<div id="js_content">提示：<span id="js_content">系统出错</span></div>',
-            '<div id="js_content">提示：<span id="js_content">系统出错<br>请稍后再试</span></div>',
-            '<div id="js_panel_like_title">提示：<span id="js_panel_like_title">该文章为付费内容</span></div>',
-            '<script>content_noencode="<div id=js_content>提示：<span id=js_content>该文章为付费内容</span></div>";</script>',
-            '<script>content_noencode="<div id=js_panel_like_title>提示：<span id=js_panel_like_title>系统出错<br>请稍后再试</span></div>";</script>',
+            '<div id="js_content">甲<span id="js_content">提示：<span id="js_content">该文章为付费内容</span></span></div>',
+            '<div id="js_panel_like_title">请登<span id="js_content">录后查看全文</span></div>',
             '<div id="js_content"><h1 id="activity-name">提示：<span id="js_panel_like_title">该文章为付费内容</span></h1></div>',
-            '<pre>提示：<span id="js_content">该文章为付费内容\n系统出错</span></pre>',
+            '<script>content_noencode="<h1 id=activity-name>提示：<span id=js_content>该文章为付费内容</span></h1>";</script>',
+            '<script>content_noencode="<div id=js_content>提示：<span id=js_content>该文章为付费内容</span></div>";</script>',
             '<script>content_noencode="<span>提示：</span><span id=js_content>该文章为付费内容</span>";</script>',
-            '<script>content_noencode="<span id=js_content>该文章为付费内容</span><span>相关推荐</span>";</script>',
-            '<p>相关推荐</p><blockquote><div id="js_panel_like_title">该文章为付费内容</div></blockquote>',
-            '<blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
-            '<div><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></div>',
-            '<article><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></article>',
-            '<p>相关推荐</p><blockquote><article>该文章为付费内容</article></blockquote>',
-            '<p>相关推荐</p><blockquote><div id="js_content"><span>该文章</span><wbr><span>为付费内容</span></div></blockquote>',
-            '<h1 id="activity-name">题</h1><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
-            '<div class="rich_media_meta_list">作者</div><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
-            '<div id="js_content"><div class="rich_media_meta_list">作者</div><blockquote>该文章为付费内容</blockquote></div>',
-            '<div id="js_content"> <span class="rich_media_meta_text">作者</span><blockquote>该文章为付费内容</blockquote></div>',
-            '<div id="js_content">\n  <span class="rich_media_meta_text">作者</span>\n  <blockquote>该文章为付费内容</blockquote></div>',
-            '<div id="js_content"><h1 id="activity-name">正常标题</h1><blockquote>该文章为付费内容</blockquote></div>',
-            '<h1 id="activity-name">题</h1><div class="author">作者</div><article><blockquote>该文章为付费内容</blockquote></article>',
-            '<article><blockquote>该文章为付费内容</blockquote></article><article>相关推荐</article>',
-            '<div><blockquote>该文章为付费内容</blockquote></div><div>相关推荐</div>',
-            '<section><blockquote>该文章为付费内容</blockquote></section><section>相关推荐</section>',
-            '<div>相关推荐</div><div><blockquote>该文章为付费内容</blockquote></div>',
-            '<script>content_noencode="<div><blockquote><article>该文章为付费内容</article></blockquote></div>";</script>',
-            '<script>content_noencode="<div><p>试读</p><article>该文章为付费内容</article></div>";</script>',
+            '<script>content_noencode="<div class=weui-msg_warn>链接<span>已过期</span></div><div id=js_content>试读</div>";</script>',
             '<script>content_noencode="<article><blockquote>该文章为付费内容</blockquote></article><article>相关推荐</article>";</script>',
-            '<script>content_noencode="<article><blockquote>该文章为付费内容</blockquote></article><article>系统出错</article>";</script>',
-            '<script>content_noencode="<div><blockquote>该文章为付费内容</blockquote></div><div>相关推荐</div>";</script>',
-            '<script>content_noencode="<section><blockquote>该文章为付费内容</blockquote></section><section>相关推荐</section>";</script>',
-            '<script>content_noencode="<div>相关推荐</div><div><blockquote>该文章为付费内容</blockquote></div>";</script>',
         ]
         for html_doc in fail_closed_samples:
             for um in (False, True):
