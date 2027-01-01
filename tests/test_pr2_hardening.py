@@ -287,11 +287,12 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(payload["content_status"], "text_complete")
                 self.assertEqual(models, 0)
 
-        # T3 + T3b: fallback prose inside same <div> (including nested <div>/<section> inside <blockquote> and content_noencode) passes.
+        # T3 + T3b + V2b: fallback/article prose inside same root (including nested <div>/<section>/<article> inside <blockquote> and content_noencode) passes.
         for html_doc in (
             "<div><p>付费提示写作</p><blockquote>该文章为付费内容</blockquote></div>",
             "<div><p>付费提示写作</p><blockquote><div>该文章为付费内容</div></blockquote></div>",
             "<div><p>付费提示写作</p><blockquote><section>该文章为付费内容</section></blockquote></div>",
+            "<article><p>付费提示写作</p><blockquote><article>该文章为付费内容</article></blockquote></article>",
         ):
             with self.subTest(fallback_prose=html_doc):
                 rc0, p0, _, m0 = _run_cli([(200, html_doc)], use_model=False)
@@ -299,10 +300,22 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 rc1, p1, _, m1 = _run_cli([(200, html_doc)], use_model=True)
                 self.assertEqual((rc1, p1["content_status"], m1), (0, "text_complete", 1))
 
-        noencode_nested = '<script>content_noencode="<div><p>付费提示写作</p><blockquote><div>该文章为付费内容</div></blockquote></div>";</script>'
-        for um in (False, True):
-            rc, payload, _, models = _run_cli([(200, noencode_nested)], use_model=um)
-            self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
+        for noencode_ok in (
+            '<script>content_noencode="<div><p>付费提示写作</p><blockquote><div>该文章为付费内容</div></blockquote></div>";</script>',
+            '<script>content_noencode="<div><p>付费提示写作</p><blockquote><article>该文章为付费内容</article></blockquote></div>";</script>',
+            '<script>content_noencode="<div><p>前文</p><blockquote><article>该文章为付费内容</article></blockquote><p>后文</p></div>";</script>',
+        ):
+            for um in (False, True):
+                rc, payload, _, models = _run_cli([(200, noencode_ok)], use_model=um)
+                self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
+
+        for noencode_blocked in (
+            '<script>content_noencode="<div><blockquote><article>该文章为付费内容</article></blockquote></div>";</script>',
+            '<script>content_noencode="<div><p>试读</p><article>该文章为付费内容</article></div>";</script>',
+        ):
+            for um in (False, True):
+                rc, payload, _, models = _run_cli([(200, noencode_blocked)], use_model=um)
+                self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
         # T3a: model selecting ONLY a quoted paywall <p> (even split by inline <span>/<wbr>) must be blocked;
         # selecting bare-body prose + quote together must pass.
@@ -335,6 +348,11 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             "<blockquote>该文章为付费内容</blockquote>",
             "<div><blockquote><div>该文章为付费内容</div></blockquote></div>",
             '<p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
+            '<p>相关推荐</p><blockquote><span id="js_content">该文章为付费内容</span></blockquote>',
+            '<p>相关推荐</p><blockquote> <span id="js_content">该文章为付费内容</span></blockquote>',
+            '<p>相关推荐</p><blockquote>\n  <span id="js_panel_like_title">该文章为付费内容</span></blockquote>',
+            '<blockquote>例子：<span id="js_content">该文章为付费内容</span></blockquote>',
+            '<p>例子：<span id="js_content">该文章为付费内容</span></p>',
             '<p>相关推荐</p><blockquote><div id="js_panel_like_title">该文章为付费内容</div></blockquote>',
             '<blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
             '<div><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></div>',
