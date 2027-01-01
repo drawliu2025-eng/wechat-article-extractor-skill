@@ -270,7 +270,7 @@ def _script_text(dom):
                 stack.append(child)
     return '\n'.join(chunks)
 
-def _is_blocked(dom, title, msg_title):
+def _is_blocked(dom, title, msg_title, roots=None):
     for t in (title, msg_title):
         t = ' '.join((t or '').split())
         if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
@@ -312,7 +312,33 @@ def _is_blocked(dom, title, msg_title):
                 non_quote_prose_roots.add(l_root)
 
     # Stack entry: (cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root)
-    stack = [(0, False, False, False, False, False, False, 0, False, False, False)]
+    if roots is None:
+        stack = [(0, False, False, False, False, False, False, 0, False, False, False)]
+    else:
+        wanted = set(roots)
+        anc_flags = {}
+        astack = [(0, False, False, False)]
+        while astack:
+            cur, aq, ap, am = astack.pop()
+            if cur in wanted:
+                anc_flags[cur] = (aq, ap, am)
+            node = dom.nodes[cur]
+            tag = node['tag']
+            if tag in TITLE_EXCLUDE:
+                continue
+            attrs = node['attrs']
+            nid = attrs.get('id') or ''
+            cls = (attrs.get('class') or '').split()
+            cq = aq or tag == 'blockquote'
+            cp = ap or tag == 'pre'
+            cm = am or bool((nid and META_AREA_RE.search(nid)) or any(META_AREA_RE.search(c) for c in cls))
+            for ch in reversed(node['children']):
+                if isinstance(ch, int):
+                    astack.append((ch, cq, cp, cm))
+        stack = []
+        for rid in reversed(roots):
+            aq, ap, am = anc_flags.get(rid, (False, False, False))
+            stack.append((rid, False, False, False, False, aq, ap, 0, am, False, False))
     while stack and not blocked:
         cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root = stack.pop()
         if closing is None:
@@ -386,7 +412,7 @@ def _is_blocked(dom, title, msg_title):
         child_pre = in_pre or tag == 'pre'
         child_meta = in_meta or is_meta
         child_root = body_root
-        if not child_header:
+        if roots is None and not child_header and not in_quote:
             if node_id in ('js_content', 'js_panel_like_title'):
                 child_root = cur
             else:
@@ -681,7 +707,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
                 if unknown and ids:
                     extracted=run_generated_tool(validated,d,candidates,source)
                     extracted_lines=[ln.strip() for ln in extracted.splitlines() if ln.strip()]
-                    if extracted_lines and all(BLOCK.match(ln) or ERROR_PAGE_ONLY.match(ln) for ln in extracted_lines):
+                    if _is_blocked(d, '', '', roots=ids) or (extracted_lines and all(BLOCK.match(ln) or ERROR_PAGE_ONLY.match(ln) for ln in extracted_lines)):
                         audit.update(status='blocked',selected_nodes=ids,tool_plan=plan,elapsed_seconds=round(time.monotonic()-started,2))
                         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                         return r, False
