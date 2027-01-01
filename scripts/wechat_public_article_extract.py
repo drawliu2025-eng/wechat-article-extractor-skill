@@ -101,7 +101,70 @@ class DOM(HTMLParser):
 
 MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
 
-BLOCK = re.compile(r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看')
+BLOCK = re.compile(
+    r'^(?:当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
+    r'该内容已被发布者删除|该内容已被删除|该文章为付费内容|'
+    r'此?内容因违规无法查看|请登录后查看)'
+    r'(?:[，,。.！!：:\s].{0,60}|即可继续访问|链接|全文)?$'
+)
+ERROR_CONTAINER_BLOCK = re.compile(
+    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|'
+    r'该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
+    r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
+)
+ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错)(?:[，,。.！!：:\s].{0,40})?$')
+INLINE_TAGS = {'a','abbr','b','cite','code','em','font','i','label','mark','q','s','small','span','strong','sub','sup','u'}
+
+def _visible_lines(dom):
+    chunks = []
+    stack = [(0, False, False)]
+    while stack:
+        cur, closing, in_pre = stack.pop()
+        if closing is None:
+            if not in_pre and ('\n' in cur or '\r' in cur):
+                cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
+            chunks.append(cur)
+            continue
+        tag = dom.nodes[cur]['tag']
+        if closing:
+            if tag not in INLINE_TAGS:
+                chunks.append('\n')
+            continue
+        if tag in dom.EXCLUDE:
+            continue
+        if tag not in INLINE_TAGS:
+            chunks.append('\n')
+        child_pre = in_pre or tag == 'pre'
+        stack.append((cur, True, child_pre))
+        for child in reversed(dom.nodes[cur]['children']):
+            stack.append((child, False, child_pre) if isinstance(child, int) else (child, None, child_pre))
+    raw = ''.join(chunks)
+    if len(raw) > 25000:
+        raw = raw[:20000] + '\n' + raw[-5000:]
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+def _is_blocked(dom, title, msg_title):
+    meta_titles = [t.strip() for t in (title, msg_title) if t and t.strip()]
+    for i in dom.descendants(0, skip_excluded=True):
+        node = dom.nodes[i]
+        tag = node['tag']; attrs = node['attrs']
+        node_id = attrs.get('id') or ''
+        classes = (attrs.get('class') or '').split()
+        if node_id == 'js_global_error_msg' or any(c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes):
+            if ERROR_CONTAINER_BLOCK.search(dom.text(i)):
+                return True
+        if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
+            val = (attrs.get('content') or '').strip()
+            if val: meta_titles.append(val)
+        elif node_id == 'activity-name' or 'rich_media_title' in classes:
+            val = dom.text(i).strip()
+            if val: meta_titles.append(val)
+    if any(BLOCK.match(t) or ERROR_PAGE_ONLY.match(t) for t in meta_titles):
+        return True
+    lines = _visible_lines(dom)
+    if any(BLOCK.match(line) for line in lines):
+        return True
+    return len(lines) == 1 and bool(ERROR_PAGE_ONLY.match(lines[0]))
 
 def model_runner(prompt, timeout=55, images=None):
     # Existing native provider first; existing authenticated Codex as bounded fallback.
@@ -193,19 +256,19 @@ def run_generated_tool(plan, dom, candidates, source):
 
 def extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
     d=DOM(source)
-    page_text=d.text(0)
     r={'ok':False,'text_ok':False,'content_complete':False,'content_status':'unknown_structure',
        'status_code':status,'text':'','text_length':0,'images':[],'media':[],
        'model_fallback':{'triggered':False,'status':'not_needed'},'blocker_suspected':False}
-    title=next((d.text(i) for i,n in enumerate(d.nodes) if n['tag']=='title'),'')
+    title=next((d.text(i) for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['tag']=='title'),'')
+    msg_title_match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',source,re.S)
+    msg_title=html.unescape(msg_title_match.group(2)) if msg_title_match else ''
     if not title:
-        match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',source,re.S)
-        title=html.unescape(match.group(2)) if match else ''
+        title=msg_title
     r['title']=title or None
     for key,var in [('account','nickname'),('publish_time_raw','ct')]:
         match=re.search(r'\b'+var+r'\s*=\s*([\'"])(.*?)\1',source,re.S)
         r[key]=html.unescape(match.group(2)) if match else None
-    if status is None or not 200 <= status < 300 or BLOCK.search(page_text[:5000]):
+    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_title):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
         return r
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
