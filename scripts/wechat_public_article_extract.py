@@ -223,6 +223,49 @@ def model_runner(prompt, timeout=55, images=None):
         attempts.append({'route':'codex_exec','status':'failed','error':type(exc).__name__})
         return {'text':None,'attempts':attempts}
 
+TOOL_ATTRS = ('alt', 'title', 'aria-label', 'data-content')
+
+def _unescape_js_literal(raw):
+    return re.sub(
+        r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)',
+        lambda m: chr(int(m[1][1:], 16)) if m[1][0] in 'ux' and len(m[1]) > 1 else {'n': '\n', 'r': '\r', 't': '\t'}.get(m[1], m[1]),
+        raw,
+    )
+
+def _parse_model_json(raw):
+    if not isinstance(raw, str):
+        raise ValueError('model_output_not_text')
+    text = raw.strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.I)
+        text = re.sub(r'\s*```$', '', text)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError('model_json_not_object')
+    return data
+
+def _validate_tool_plan(plan, candidates):
+    if not isinstance(plan, dict):
+        raise ValueError('tool_plan_not_object')
+    if any(k not in ('node_ids', 'mode', 'attributes', 'decode') for k in plan):
+        raise ValueError('tool_plan_unknown_field')
+    ids = plan.get('node_ids', [])
+    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+        raise ValueError('tool_plan_bad_node_ids')
+    available = {c['id']: c for c in candidates}
+    if any(i not in available for i in ids):
+        raise ValueError('tool_plan_unknown_node')
+    mode = plan.get('mode', 'text')
+    if not isinstance(mode, str) or mode not in ('text', 'text_with_attributes'):
+        raise ValueError('tool_plan_bad_mode')
+    attrs = plan.get('attributes', [])
+    if not isinstance(attrs, list) or any(not isinstance(name, str) or name not in TOOL_ATTRS for name in attrs):
+        raise ValueError('tool_plan_bad_attribute')
+    decode = plan.get('decode')
+    if decode not in (None, 'html_entities'):
+        raise ValueError('tool_plan_bad_decode')
+    return {'node_ids': list(dict.fromkeys(ids)), 'mode': mode, 'attributes': attrs, 'decode': decode}
+
 def run_generated_tool(plan, dom, candidates, source):
     """Interpret a model-built extraction plan using a deliberately tiny DSL.
 
@@ -230,31 +273,25 @@ def run_generated_tool(plan, dom, candidates, source):
     but it cannot return rewritten prose, execute Python/JS, fetch a URL, or
     access the filesystem. This is the tool-factory boundary.
     """
-    if not isinstance(plan, dict): raise ValueError('tool_plan_not_object')
-    ids=plan.get('node_ids', [])
-    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
-        raise ValueError('tool_plan_bad_node_ids')
-    available={c['id']:c for c in candidates}
-    if any(i not in available for i in ids): raise ValueError('tool_plan_unknown_node')
-    mode=plan.get('mode','text')
-    if mode not in ('text','text_with_attributes'): raise ValueError('tool_plan_bad_mode')
-    pieces=[]
-    for i in dict.fromkeys(ids):
+    validated = _validate_tool_plan(plan, candidates)
+    pieces = []
+    for i in validated['node_ids']:
         pieces.append(dom.text(i))
-        if mode=='text_with_attributes':
-            attrs=dom.nodes[i]['attrs']
-            for name in plan.get('attributes',[]):
-                if not isinstance(name,str) or name not in ('alt','title','aria-label','data-content'):
-                    raise ValueError('tool_plan_bad_attribute')
-                if attrs.get(name): pieces.append(html.unescape(attrs[name]))
-    text='\n'.join(x for x in pieces if x).strip()
-    if not text: raise ValueError('tool_plan_empty')
+        if validated['mode'] == 'text_with_attributes':
+            attrs = dom.nodes[i]['attrs']
+            for name in validated['attributes']:
+                value = attrs.get(name)
+                if isinstance(value, str) and value:
+                    pieces.append(html.unescape(value))
+    text = '\n'.join(x for x in pieces if x).strip()
     # A generated tool can normalize transport encoding, never semantic text.
-    if plan.get('decode') not in (None,'html_entities'):
-        raise ValueError('tool_plan_bad_decode')
+    if validated['decode'] == 'html_entities':
+        text = html.unescape(text).strip()
+    if not text:
+        raise ValueError('tool_plan_empty')
     return text
 
-def extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
+def _extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
     d=DOM(source)
     r={'ok':False,'text_ok':False,'content_complete':False,'content_status':'unknown_structure',
        'status_code':status,'text':'','text_length':0,'images':[],'media':[],
@@ -270,7 +307,7 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
         r[key]=html.unescape(match.group(2)) if match else None
     if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_title):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
-        return r
+        return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
     if not selected:
@@ -278,9 +315,13 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
         match=re.search(r'\bcontent_noencode\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1\s*;',source,re.S)
         if match:
             raw=match.group(2)
-            if match.group(1)=='"': fragment=json.loads('"'+raw+'"')
+            if match.group(1)=='"':
+                try:
+                    fragment=json.loads('"'+raw+'"')
+                except json.JSONDecodeError:
+                    fragment=_unescape_js_literal(raw)
             else:
-                fragment=re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)',lambda m:chr(int(m[1][1:],16)) if m[1][0] in 'ux' and len(m[1])>1 else {'n':'\n','r':'\r','t':'\t'}.get(m[1],m[1]),raw)
+                fragment=_unescape_js_literal(raw)
             d=DOM(html.unescape(fragment)); selected=[0]; field='content_noencode'
     r['text']='\n'.join(d.text(i) for i in selected).strip()
     if selected and not r['text']:
@@ -347,16 +388,16 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
                 if isinstance(raw,dict):
                     audit['attempts']=raw['attempts'];raw=raw['text']
                     if raw is None: raise RuntimeError('all model routes failed')
-                answer=json.loads(raw.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip())
-                plan=answer.get('tool_plan')
-                if plan is None:
+                answer=_parse_model_json(raw)
+                if 'tool_plan' in answer:
+                    plan=answer['tool_plan']
+                else:
                     # Backward-compatible with the previous bounded model contract.
                     plan={'node_ids':answer.get('node_ids',[]),'mode':'text'}
-                ids=plan.get('node_ids',[]) if isinstance(plan,dict) else []
-                available={c['id']:c for c in candidates}
-                if not isinstance(ids,list) or any(type(i) is not int or i not in available for i in ids): raise ValueError('invalid candidate selection')
+                validated=_validate_tool_plan(plan,candidates)
+                ids=validated['node_ids']
                 if unknown and ids:
-                    r['text']=run_generated_tool(plan,d,candidates,source); field='model_generated_tool'
+                    r['text']=run_generated_tool(validated,d,candidates,source); field='model_generated_tool'
                 audit.update(status='succeeded',selected_nodes=ids,tool_plan=plan,diagnosis=str(answer.get('diagnosis',''))[:500],next_action=answer.get('next_action'))
             except Exception as exc:
                 audit.update(status='failed',error=type(exc).__name__)
@@ -367,7 +408,11 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
     r['content_status']='media_pending' if pending else 'text_complete' if r['text_ok'] else 'unknown_structure'
     r['content_complete']=r['text_ok'] and not pending
     r['ok']=r['content_complete']
-    return r
+    return r, bool(candidates)
+
+def extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
+    result, _ = _extract_page(source, status, allow_model, runner, model_timeout)
+    return result
 
 def usable(result, html_text):
     return bool(result.get('text_ok') or result.get('media') or result.get('images')) and not result.get('blocker_suspected')
@@ -376,16 +421,23 @@ def read_url(url, timeout=20, allow_model=True, model_timeout=55, process_media=
     parsed=urllib.parse.urlparse(url)
     if parsed.scheme!='https' or parsed.netloc!='mp.weixin.qq.com' or parsed.path not in ('/s','/s/') and not parsed.path.startswith('/s/'):
         return {'ok':False,'content_status':'blocked','error':'URL_NOT_WECHAT_MP','method':'blocked'}
+    saved=None
     for ua,method in [(DESKTOP_UA,'normal_fetch'),(WECHAT_UA,'wechat_ua_fallback')]:
+        has_candidates=False
         try:
             status,source=fetch(url,ua,timeout)
-            result=extract_page(source,status,allow_model=False)
+            result,has_candidates=_extract_page(source,status,allow_model=False)
         except Exception as exc:
             result={'ok':False,'error':type(exc).__name__,'content_status':'fetch_failed'}
             source='';status=None
         result['method']=method
-        if usable(result,source) or method=='wechat_ua_fallback': break
-    if source and allow_model and result['model_fallback']['status']=='disabled':
+        if usable(result,source): break
+        if method=='normal_fetch':
+            if source and not result.get('blocker_suspected') and result.get('content_status')!='fetch_failed' and has_candidates:
+                saved=(result,source,status,method)
+        elif saved and not result.get('blocker_suspected') and result.get('content_status')!='blocked' and not has_candidates:
+            result,source,status,method=saved
+    if source and allow_model and result.get('model_fallback',{}).get('status')=='disabled':
         result=extract_page(source,status,allow_model=True,model_timeout=model_timeout)
         result['method']=method
     if process_media and allow_model and source and result.get('media') and not result.get('blocker_suspected'):
