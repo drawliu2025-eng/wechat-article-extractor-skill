@@ -39,14 +39,17 @@ class DOM(HTMLParser):
     def __init__(self, source):
         super().__init__(convert_charrefs=True)
         self.nodes = [{'tag':'root','attrs':{},'children':[]}]
+        self.parents = [-1]
         self.stack = [0]
         self._text_cache = {}
         self.feed(source)
     def handle_starttag(self, tag, attrs):
         if self._text_cache: self._text_cache.clear()
         n = len(self.nodes)
+        parent = self.stack[-1]
         self.nodes.append({'tag':tag,'attrs':dict(attrs),'children':[]})
-        self.nodes[self.stack[-1]]['children'].append(n)
+        self.parents.append(parent)
+        self.nodes[parent]['children'].append(n)
         if tag not in self.VOID: self.stack.append(n)
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -295,9 +298,20 @@ def _is_blocked(dom, title, msg_title, roots=None):
         if BLOCK.match(text):
             blocked = True
 
+    def _in_pre(idx):
+        cur = dom.parents[idx]
+        while cur >= 0:
+            if dom.nodes[cur]['tag'] == 'pre':
+                return True
+            cur = dom.parents[cur]
+        return False
+
     wanted = set(roots) if roots is not None else ()
     # Stack entry: (cur, closing, in_err, in_title, in_header, in_pre, is_err_root, is_title_root)
-    stack = [(rid, False, False, False, False, False, False, False) for rid in reversed(roots or (0,))]
+    stack = [
+        (rid, False, False, False, False, _in_pre(rid) if roots is not None else False, False, False)
+        for rid in reversed(roots or (0,))
+    ]
     while stack and not blocked:
         cur, closing, in_err, in_title, in_header, in_pre, is_err_root, is_title_root = stack.pop()
         if closing is None:
@@ -352,7 +366,7 @@ def _is_blocked(dom, title, msg_title, roots=None):
             if val and (BLOCK.match(val) or ERROR_PAGE_ONLY.match(val)):
                 return True
         is_err = node_id == 'js_global_error_msg' or any(
-            c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes
+            c == 'global_error_msg' or c.startswith('weui-msg') for c in classes
         )
         is_title = tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes
         child_err_root = is_err and not in_err
@@ -552,10 +566,9 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
         return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
-    if selected and any(d.nodes[i]['tag'] in INLINE_TAGS for i in selected):
-        if _is_blocked(d, '', '', roots=selected):
-            r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
-            return r, False
+    if selected and _is_blocked(d, '', '', roots=selected):
+        r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+        return r, False
     if not selected:
         # Parse quoted JS literals without evaluating arbitrary page JavaScript.
         match=re.search(r'\bcontent_noencode\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1\s*;',source,re.S)
@@ -563,7 +576,8 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             fragment=_decode_js_string(match.group(1), match.group(2))
             if fragment is not None:
                 d=DOM(html.unescape(fragment))
-                if _is_blocked(d, '', ''):
+                frag_anchors=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
+                if _is_blocked(d, '', '') or (frag_anchors and _is_blocked(d, '', '', roots=frag_anchors)):
                     r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                     return r, False
                 selected=[0]; field='content_noencode'
