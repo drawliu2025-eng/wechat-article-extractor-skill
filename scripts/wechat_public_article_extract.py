@@ -412,7 +412,7 @@ def _is_blocked(dom, title, msg_title, roots=None):
         child_pre = in_pre or tag == 'pre'
         child_meta = in_meta or is_meta
         child_root = body_root
-        if roots is None and not child_header and not in_quote:
+        if roots is None and not child_header:
             if node_id in ('js_content', 'js_panel_like_title'):
                 child_root = cur
             else:
@@ -420,7 +420,7 @@ def _is_blocked(dom, title, msg_title, roots=None):
                 in_strong_root = (dom.nodes[body_root]['attrs'].get('id') or '') in ('js_content', 'js_panel_like_title')
                 if tag in ('article', 'main') and not in_strong_root:
                     child_root = cur
-                elif tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
+                elif not in_quote and tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
                     child_root = cur
         if tag not in INLINE_TAGS:
             if in_err:
