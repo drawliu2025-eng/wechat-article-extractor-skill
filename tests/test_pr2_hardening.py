@@ -137,6 +137,32 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
         self.assertEqual(ab3_res["content_status"], "text_complete")
         self.assertEqual(ab3_res["text"].count("乙"), n * 2)
 
+        # F3a + F3b: 9-child deep tree avoids O(D^2) string re-joining, and vertical duplicate IDs share one O(N) traversal.
+        orig_merge = reader.DOM._merge_children
+        merges = 0
+        chars = 0
+
+        def counting_merge(self_dom, children, results):
+            nonlocal merges, chars
+            merges += 1
+            val = orig_merge(self_dom, children, results)
+            if len(children) > 1 and isinstance(val, str):
+                chars += len(val)
+            return val
+
+        with mock.patch.object(reader.DOM, "_merge_children", counting_merge):
+            deep9 = ("<div>" + "<span>甲</span>" * 8) * 1000 + "<p>乙</p>" + "</div>" * 1000
+            text9 = reader.DOM(deep9).text(0)
+            self.assertEqual(len(text9), 16001)
+            self.assertLess(chars, 5000)
+
+            merges = 0
+            vert = '<div id="js_content">' * 1000 + "甲" + "</div>" * 1000
+            vres = reader.extract_page(vert, allow_model=False)
+            self.assertEqual(vres["content_status"], "text_complete")
+            self.assertEqual(len(vres["text"]), 1999)
+            self.assertLess(merges, 3000)
+
     def test_malformed_media_url_preserves_readable_text(self):
         html_doc = '<div id="js_content">正常正文<mp-common-videosnap data-url="https://["></mp-common-videosnap></div>'
         rc, payload, fetches, models = _run_cli([(200, html_doc)], use_model=True)
@@ -227,6 +253,9 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
         samples = [
             '<meta property="og:title" content="该文章为付费内容"><div id="js_content">试读片段</div>',
             "<script>var msg_title='该文章为付费内容';</script><div id='js_content'>试读片段</div>",
+            r'<script>var msg_title="提示：\"该文章为付费内容\"";</script><div id="js_content">试读片段</div>',
+            "<script>var msg_title='提示：\\'该文章为付费内容\\'';</script><div id='js_content'>试读片段</div>",
+            '<script>var msg_title="初始"; msg_title="该文章为付费内容";</script><div id="js_content">试读片段</div>',
             "<title>正常站点名</title><script>var msg_title='该文章为付费内容';</script><div id='js_content'>试读片段</div>",
             '<h1 id="activity-name">该文章为付费内容</h1><div id="js_content">试读片段</div>',
             '<header><h1 id="activity-name">该文章为付费内容</h1></header><div id="js_content">试读片段</div>',
