@@ -58,21 +58,17 @@ class DOM(HTMLParser):
         node=self.nodes[idx]
         if node['tag'] in self.EXCLUDE: return ''
         return '\n'.join(self.text(c) if isinstance(c,int) else c for c in node['children']).strip()
-    def descendants(self, idx):
+    def descendants(self, idx, skip_excluded=False):
+        node = self.nodes[idx]
+        if skip_excluded and node['tag'] in self.EXCLUDE:
+            return
         yield idx
-        for c in self.nodes[idx]['children']:
-            if isinstance(c,int): yield from self.descendants(c)
+        for child in node['children']:
+            if isinstance(child, int):
+                yield from self.descendants(child, skip_excluded)
     def excluded(self, idx):
-        # Candidates below navigation or script/style are never model-selectable.
-        def walk(n, excluded=False):
-            excluded = excluded or self.nodes[n]['tag'] in self.EXCLUDE
-            if n == idx: return excluded
-            for c in self.nodes[n]['children']:
-                if isinstance(c,int):
-                    found=walk(c,excluded)
-                    if found is not None: return found
-            return None
-        return walk(0)
+        if 0 <= idx < len(self.nodes):
+            return idx not in self.descendants(0, skip_excluded=True)
 
 BLOCK = re.compile(r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看')
 
@@ -192,20 +188,33 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
             else:
                 fragment=re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)',lambda m:chr(int(m[1][1:],16)) if m[1][0] in 'ux' and len(m[1])>1 else {'n':'\n','r':'\r','t':'\t'}.get(m[1],m[1]),raw)
             d=DOM(html.unescape(fragment)); selected=[0]; field='content_noencode'
-    if selected and not any(d.text(i) for i in selected):
+    r['text']='\n'.join(d.text(i) for i in selected).strip()
+    if selected and not r['text']:
         # Empty text may still be a real media container; keep it only if it contains media.
         has_media=any(d.nodes[j]['tag'] in ('img','video','audio','mpvoice','mpvideo','mp-video','iframe') for i in selected for j in d.descendants(i))
         if not has_media: selected=[]; field=None
     candidates=[]
     if not selected:
-        for i,n in enumerate(d.nodes):
-            if n['tag'] in ('article','main','section','div','p') and not d.excluded(i):
-                text=d.text(i)
-                if text: candidates.append({'id':i,'tag':n['tag'],'text':text[:12000]})
-        # Prefer semantic outer content. Other structures remain candidates for the model.
-        semantic=[c for c in candidates if c['tag'] in ('article','main')]
-        candidates=(semantic or candidates)[:12]
-    scope=set(j for i in (selected or [c['id'] for c in candidates]) for j in d.descendants(i))
+        # Late semantic nodes outrank even a full list of fallback paragraphs.
+        semantic = []
+        for i in d.descendants(0, skip_excluded=True):
+            tag = d.nodes[i]['tag']
+            if tag in ('article', 'main'):
+                target = semantic
+            elif tag in ('section', 'div', 'p') and not semantic and len(candidates) < 12:
+                target = candidates
+            else:
+                continue
+            text = d.text(i)
+            if text:
+                target.append({'id': i, 'tag': tag, 'text': text[:12000]})
+            if len(semantic) == 12:
+                break
+        candidates = semantic or candidates
+    # Only images and iframes use scope membership. Other media are page-wide.
+    roots = selected or [c['id'] for c in candidates]
+    scope = {j for i in roots for j in d.descendants(i)
+             if d.nodes[j]['tag'] in ('img', 'iframe')}
     for i,n in enumerate(d.nodes):
         a=n['attrs']; tag=n['tag']
         if tag=='img' and i in scope:
@@ -219,7 +228,6 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
             r['media'].append({'kind':tag,'url':media_url,
                 'id':media_id,
                 'state':'not_understood','reason':'MEDIA_CONTENT_NOT_READ'})
-    r['text']='\n'.join(d.text(i) for i in selected).strip()
     unknown=not bool(r['text'])
     reasons=[]
     if unknown: reasons.append('unknown_structure_or_empty_body')
@@ -281,7 +289,7 @@ def read_url(url, timeout=20, allow_model=True, model_timeout=55, process_media=
             source='';status=None
         result['method']=method
         if usable(result,source) or method=='wechat_ua_fallback': break
-    if source and result.get('content_status')!='blocked' and allow_model:
+    if source and allow_model and result['model_fallback']['status']=='disabled':
         result=extract_page(source,status,allow_model=True,model_timeout=model_timeout)
         result['method']=method
     if process_media and allow_model and source and result.get('media') and not result.get('blocker_suspected'):
