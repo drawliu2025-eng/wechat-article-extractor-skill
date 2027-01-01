@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import urllib.parse
+from collections import deque
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -39,8 +40,10 @@ class DOM(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.nodes = [{'tag':'root','attrs':{},'children':[]}]
         self.stack = [0]
+        self._text_cache = {}
         self.feed(source)
     def handle_starttag(self, tag, attrs):
+        if self._text_cache: self._text_cache.clear()
         n = len(self.nodes)
         self.nodes.append({'tag':tag,'attrs':dict(attrs),'children':[]})
         self.nodes[self.stack[-1]]['children'].append(n)
@@ -53,24 +56,258 @@ class DOM(HTMLParser):
             if self.nodes[self.stack[i]]['tag'] == tag:
                 del self.stack[i:]
                 break
-    def handle_data(self, value): self.nodes[self.stack[-1]]['children'].append(value)
+    def handle_data(self, value):
+        if self._text_cache: self._text_cache.clear()
+        self.nodes[self.stack[-1]]['children'].append(value)
+    def _merge_children(self, children, results):
+        n = len(children)
+        if n == 0:
+            return ''
+        if n == 1:
+            c = children[0]
+            return results.pop(c) if isinstance(c, int) else c.strip()
+        items = [results.pop(c) if isinstance(c, int) else c for c in children]
+        best = -1
+        best_len = -1
+        long_str = -1
+        long_len = 63
+        for k, item in enumerate(items):
+            if isinstance(item, deque):
+                if len(item) > best_len:
+                    best = k
+                    best_len = len(item)
+            elif len(item) > long_len:
+                long_str = k
+                long_len = len(item)
+        if best < 0:
+            if long_str < 0:
+                return '\n'.join(items).strip()
+            best = long_str
+            dq = deque([items[best]])
+        else:
+            dq = items[best]
+        for k in range(best - 1, -1, -1):
+            dq.appendleft('\n')
+            item = items[k]
+            if isinstance(item, deque):
+                dq.extendleft(reversed(item))
+            else:
+                dq.appendleft(item)
+        for k in range(best + 1, n):
+            dq.append('\n')
+            item = items[k]
+            if isinstance(item, deque):
+                dq.extend(item)
+            else:
+                dq.append(item)
+        while dq:
+            s = dq[0].lstrip()
+            if s:
+                dq[0] = s
+                break
+            dq.popleft()
+        while dq:
+            s = dq[-1].rstrip()
+            if s:
+                dq[-1] = s
+                break
+            dq.pop()
+        return dq if dq else ''
+    def _collect_texts(self, roots, limit=None):
+        cache = self._text_cache
+        wanted = set(roots)
+        out = {}
+        for root in roots:
+            if root in out:
+                continue
+            if root in cache:
+                out[root] = ''
+                continue
+            if self.nodes[root]['tag'] in self.EXCLUDE:
+                cache[root] = ''
+                out[root] = ''
+                continue
+            results = {}
+            stack = [(root, False)]
+            while stack:
+                cur, done = stack.pop()
+                if done:
+                    val = self._merge_children(self.nodes[cur]['children'], results)
+                    if not val:
+                        cache[cur] = ''
+                    if cur in wanted and cur not in out:
+                        if isinstance(val, str):
+                            out[cur] = val if limit is None else val[:limit]
+                        elif limit is None:
+                            out[cur] = ''.join(val)
+                        else:
+                            parts = []
+                            total = 0
+                            for piece in val:
+                                if total + len(piece) >= limit:
+                                    parts.append(piece[:limit - total])
+                                    break
+                                parts.append(piece)
+                                total += len(piece)
+                            out[cur] = ''.join(parts)
+                    results[cur] = val
+                    continue
+                if cur in cache:
+                    results[cur] = ''
+                    if cur in wanted:
+                        out[cur] = ''
+                    continue
+                node = self.nodes[cur]
+                if node['tag'] in self.EXCLUDE:
+                    cache[cur] = ''
+                    results[cur] = ''
+                    if cur in wanted:
+                        out[cur] = ''
+                    continue
+                stack.append((cur, True))
+                for child in reversed(node['children']):
+                    if isinstance(child, int):
+                        stack.append((child, False))
+        return out
+    def _nonempty_flags(self):
+        flags = bytearray(len(self.nodes))
+        stack = [(0, False)]
+        while stack:
+            cur, done = stack.pop()
+            if done:
+                node = self.nodes[cur]
+                for c in node['children']:
+                    if (flags[c] if isinstance(c, int) else bool(c.strip())):
+                        flags[cur] = 1
+                        break
+                continue
+            node = self.nodes[cur]
+            if node['tag'] in self.EXCLUDE:
+                continue
+            stack.append((cur, True))
+            for child in reversed(node['children']):
+                if isinstance(child, int):
+                    stack.append((child, False))
+        return flags
     def text(self, idx):
-        node=self.nodes[idx]
-        if node['tag'] in self.EXCLUDE: return ''
-        return '\n'.join(self.text(c) if isinstance(c,int) else c for c in node['children']).strip()
+        n = len(self.nodes)
+        if idx < -n or idx >= n:
+            raise IndexError('node index out of range')
+        if idx < 0:
+            idx += n
+        if idx in self._text_cache:
+            return self._text_cache[idx]
+        return self._collect_texts([idx])[idx]
     def descendants(self, idx, skip_excluded=False):
-        node = self.nodes[idx]
-        if skip_excluded and node['tag'] in self.EXCLUDE:
-            return
-        yield idx
-        for child in node['children']:
-            if isinstance(child, int):
-                yield from self.descendants(child, skip_excluded)
+        stack = [idx]
+        while stack:
+            cur = stack.pop()
+            node = self.nodes[cur]
+            if skip_excluded and node['tag'] in self.EXCLUDE:
+                continue
+            yield cur
+            for child in reversed(node['children']):
+                if isinstance(child, int):
+                    stack.append(child)
     def excluded(self, idx):
         if 0 <= idx < len(self.nodes):
             return idx not in self.descendants(0, skip_excluded=True)
 
-BLOCK = re.compile(r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看')
+MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
+
+BLOCK = re.compile(
+    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
+    r'该内容已被(?:发布者)?删除|该文章为付费内容|内容因违规无法查看|请登录后查看'
+)
+ERROR_CONTAINER_BLOCK = re.compile(
+    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
+    r'该内容已被(?:发布者)?删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
+    r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
+)
+INLINE_TAGS = {
+    'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'del', 'dfn', 'em',
+    'font', 'i', 'ins', 'kbd', 'label', 'mark', 'q', 'rb', 'rp', 'rt', 'rtc',
+    'ruby', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'time', 'u',
+    'var', 'wbr',
+}
+BLOCK_EXCLUDE = {'script', 'style', 'template', 'noscript'}
+
+def _script_text(dom):
+    chunks = []
+    stack = [0]
+    while stack:
+        cur = stack.pop()
+        node = dom.nodes[cur]
+        tag = node['tag']
+        if tag in ('template', 'noscript'):
+            continue
+        if tag == 'script':
+            chunks.append(''.join(c for c in node['children'] if isinstance(c, str)))
+            continue
+        for child in reversed(node['children']):
+            if isinstance(child, int):
+                stack.append(child)
+    return '\n'.join(chunks)
+
+def _is_blocked(dom, title, msg_title):
+    titles = (title, *(msg_title if isinstance(msg_title, (list, tuple)) else (msg_title,)))
+    for t in titles:
+        t = ' '.join((t or '').split())
+        if t and BLOCK.search(t):
+            return True
+    vis_buf = []
+    err_buf = []
+    blocked = False
+    # Single O(N) pass: fail-closed BLOCK check across full visible inline-joined text
+    # (skipping script/style/template/noscript), explicit error containers (.weui-msg*,
+    # .global_error_msg, #js_global_error_msg), and og:title/twitter:title metadata.
+    stack = [(0, False, False, False)]
+    while stack and not blocked:
+        cur, closing, in_err, is_err_root = stack.pop()
+        if closing is None:
+            vis_buf.append(cur)
+            if in_err:
+                err_buf.append(cur)
+            continue
+        tag = dom.nodes[cur]['tag']
+        if closing:
+            if tag not in INLINE_TAGS:
+                vis_buf.append('\n')
+                if in_err:
+                    err_buf.append('\n')
+            if is_err_root:
+                if ERROR_CONTAINER_BLOCK.search(''.join(err_buf)):
+                    blocked = True
+                err_buf.clear()
+            continue
+        if tag in BLOCK_EXCLUDE:
+            continue
+        attrs = dom.nodes[cur]['attrs']
+        node_id = attrs.get('id') or ''
+        cls_raw = attrs.get('class') or ''
+        classes = cls_raw.split() if cls_raw else ()
+        if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
+            val = ' '.join((attrs.get('content') or '').split())
+            if val and BLOCK.search(val):
+                return True
+        is_err = node_id == 'js_global_error_msg' or any(
+            c == 'global_error_msg' or c.startswith('weui-msg') for c in classes
+        )
+        child_err_root = is_err and not in_err
+        child_err = in_err or is_err
+        if tag not in INLINE_TAGS:
+            vis_buf.append('\n')
+            if in_err:
+                err_buf.append('\n')
+        if child_err_root:
+            err_buf.clear()
+        stack.append((cur, True, child_err, child_err_root))
+        for child in reversed(dom.nodes[cur]['children']):
+            stack.append((child, False, child_err, False) if isinstance(child, int)
+                         else (child, None, child_err, False))
+    if blocked:
+        return True
+    return bool(BLOCK.search(''.join(vis_buf)))
 
 def model_runner(prompt, timeout=55, images=None):
     # Existing native provider first; existing authenticated Codex as bounded fallback.
@@ -129,6 +366,73 @@ def model_runner(prompt, timeout=55, images=None):
         attempts.append({'route':'codex_exec','status':'failed','error':type(exc).__name__})
         return {'text':None,'attempts':attempts}
 
+TOOL_ATTRS = ('alt', 'title', 'aria-label', 'data-content')
+
+def _unescape_js_literal(raw):
+    return re.sub(
+        r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)',
+        lambda m: chr(int(m[1][1:], 16)) if m[1][0] in 'ux' and len(m[1]) > 1 else {'n': '\n', 'r': '\r', 't': '\t'}.get(m[1], m[1]),
+        raw,
+    )
+
+def _decode_js_string(quote, raw):
+    text = None
+    if quote == '"':
+        try:
+            text = json.loads('"' + raw + '"')
+        except json.JSONDecodeError:
+            pass
+    if text is None:
+        normalized = re.sub(
+            r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)|"',
+            lambda m: '\\"' if m[0] == '"'
+            else ('\\u00' + m[1][1:] if m[1].startswith('x') and len(m[1]) == 3
+                  else (m[0] if m[1] in ('"', '\\', '/', 'b', 'f', 'n', 'r', 't') or (m[1].startswith('u') and len(m[1]) == 5)
+                        else m[1])),
+            raw,
+        )
+        try:
+            text = json.loads('"' + normalized + '"')
+        except json.JSONDecodeError:
+            text = _unescape_js_literal(raw)
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return None
+    return text
+
+def _parse_model_json(raw):
+    if not isinstance(raw, str):
+        raise ValueError('model_output_not_text')
+    text = raw.strip()
+    if text.startswith('```'):
+        text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.I)
+        text = re.sub(r'\s*```$', '', text)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError('model_json_not_object')
+    return data
+
+def _validate_tool_plan(plan, candidates):
+    if not isinstance(plan, dict):
+        raise ValueError('tool_plan_not_object')
+    if any(k not in ('node_ids', 'mode', 'attributes', 'decode') for k in plan):
+        raise ValueError('tool_plan_unknown_field')
+    ids = plan.get('node_ids', [])
+    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+        raise ValueError('tool_plan_bad_node_ids')
+    available = {c['id']: c for c in candidates}
+    if any(i not in available for i in ids):
+        raise ValueError('tool_plan_unknown_node')
+    mode = plan.get('mode', 'text')
+    if not isinstance(mode, str) or mode not in ('text', 'text_with_attributes'):
+        raise ValueError('tool_plan_bad_mode')
+    attrs = plan.get('attributes', [])
+    if not isinstance(attrs, list) or any(not isinstance(name, str) or name not in TOOL_ATTRS for name in attrs):
+        raise ValueError('tool_plan_bad_attribute')
+    decode = plan.get('decode')
+    if decode not in (None, 'html_entities'):
+        raise ValueError('tool_plan_bad_decode')
+    return {'node_ids': list(dict.fromkeys(ids)), 'mode': mode, 'attributes': attrs, 'decode': decode}
+
 def run_generated_tool(plan, dom, candidates, source):
     """Interpret a model-built extraction plan using a deliberately tiny DSL.
 
@@ -136,95 +440,117 @@ def run_generated_tool(plan, dom, candidates, source):
     but it cannot return rewritten prose, execute Python/JS, fetch a URL, or
     access the filesystem. This is the tool-factory boundary.
     """
-    if not isinstance(plan, dict): raise ValueError('tool_plan_not_object')
-    ids=plan.get('node_ids', [])
-    if not isinstance(ids, list) or any(type(i) is not int for i in ids):
-        raise ValueError('tool_plan_bad_node_ids')
-    available={c['id']:c for c in candidates}
-    if any(i not in available for i in ids): raise ValueError('tool_plan_unknown_node')
-    mode=plan.get('mode','text')
-    if mode not in ('text','text_with_attributes'): raise ValueError('tool_plan_bad_mode')
-    pieces=[]
-    for i in dict.fromkeys(ids):
+    validated = _validate_tool_plan(plan, candidates)
+    pieces = []
+    for i in validated['node_ids']:
         pieces.append(dom.text(i))
-        if mode=='text_with_attributes':
-            attrs=dom.nodes[i]['attrs']
-            for name in plan.get('attributes',[]):
-                if not isinstance(name,str) or name not in ('alt','title','aria-label','data-content'):
-                    raise ValueError('tool_plan_bad_attribute')
-                if attrs.get(name): pieces.append(html.unescape(attrs[name]))
-    text='\n'.join(x for x in pieces if x).strip()
-    if not text: raise ValueError('tool_plan_empty')
+        if validated['mode'] == 'text_with_attributes':
+            attrs = dom.nodes[i]['attrs']
+            for name in validated['attributes']:
+                value = attrs.get(name)
+                if isinstance(value, str) and value:
+                    pieces.append(value)
+    text = '\n'.join(x for x in pieces if x).strip()
     # A generated tool can normalize transport encoding, never semantic text.
-    if plan.get('decode') not in (None,'html_entities'):
-        raise ValueError('tool_plan_bad_decode')
+    if validated['decode'] == 'html_entities':
+        text = html.unescape(text).strip()
+    if not text:
+        raise ValueError('tool_plan_empty')
     return text
 
-def extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
+def _descendants_union(dom, roots):
+    seen = set()
+    stack = list(reversed(roots))
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        yield cur
+        for child in reversed(dom.nodes[cur]['children']):
+            if isinstance(child, int) and child not in seen:
+                stack.append(child)
+
+def _extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
     d=DOM(source)
-    page_text=d.text(0)
     r={'ok':False,'text_ok':False,'content_complete':False,'content_status':'unknown_structure',
        'status_code':status,'text':'','text_length':0,'images':[],'media':[],
        'model_fallback':{'triggered':False,'status':'not_needed'},'blocker_suspected':False}
-    title=next((d.text(i) for i,n in enumerate(d.nodes) if n['tag']=='title'),'')
+    title=next((d.text(i) for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['tag']=='title'),'')
+    script_src=_script_text(d)
+    msg_titles=[]
+    for m in re.finditer(r'\bmsg_title\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1',script_src,re.S):
+        decoded=_decode_js_string(m.group(1), m.group(2))
+        msg_titles.append(html.unescape(decoded if decoded is not None else m.group(2)))
+    msg_title=msg_titles[-1] if msg_titles else ''
     if not title:
-        match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',source,re.S)
-        title=html.unescape(match.group(2)) if match else ''
+        title=msg_title
     r['title']=title or None
     for key,var in [('account','nickname'),('publish_time_raw','ct')]:
         match=re.search(r'\b'+var+r'\s*=\s*([\'"])(.*?)\1',source,re.S)
         r[key]=html.unescape(match.group(2)) if match else None
-    if status is None or not 200 <= status < 300 or BLOCK.search(page_text[:5000]):
+    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_titles):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
-        return r
-    selected=[i for i,n in enumerate(d.nodes) if n['attrs'].get('id') in ('js_content','js_panel_like_title')]
+        return r, False
+    selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
     if not selected:
         # Parse quoted JS literals without evaluating arbitrary page JavaScript.
         match=re.search(r'\bcontent_noencode\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1\s*;',source,re.S)
         if match:
-            raw=match.group(2)
-            if match.group(1)=='"': fragment=json.loads('"'+raw+'"')
-            else:
-                fragment=re.sub(r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)',lambda m:chr(int(m[1][1:],16)) if m[1][0] in 'ux' and len(m[1])>1 else {'n':'\n','r':'\r','t':'\t'}.get(m[1],m[1]),raw)
-            d=DOM(html.unescape(fragment)); selected=[0]; field='content_noencode'
-    r['text']='\n'.join(d.text(i) for i in selected).strip()
+            fragment=_decode_js_string(match.group(1), match.group(2))
+            if fragment is not None:
+                d=DOM(html.unescape(fragment))
+                if _is_blocked(d, '', ''):
+                    r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+                    return r, False
+                selected=[0]; field='content_noencode'
+    if selected:
+        texts=d._collect_texts(selected)
+        r['text']='\n'.join(texts[i] for i in selected).strip()
     if selected and not r['text']:
         # Empty text may still be a real media container; keep it only if it contains media.
-        has_media=any(d.nodes[j]['tag'] in ('img','video','audio','mpvoice','mpvideo','mp-video','iframe') for i in selected for j in d.descendants(i))
+        has_media=any(d.nodes[j]['tag'] in ('img','iframe',*MEDIA_TAGS) for j in _descendants_union(d, selected))
         if not has_media: selected=[]; field=None
     candidates=[]
     if not selected:
         # Late semantic nodes outrank even a full list of fallback paragraphs.
-        semantic = []
+        nonempty = d._nonempty_flags()
+        semantic_ids = []
+        fallback_ids = []
         for i in d.descendants(0, skip_excluded=True):
+            if not nonempty[i]:
+                continue
             tag = d.nodes[i]['tag']
             if tag in ('article', 'main'):
-                target = semantic
-            elif tag in ('section', 'div', 'p') and not semantic and len(candidates) < 12:
-                target = candidates
-            else:
-                continue
-            text = d.text(i)
-            if text:
-                target.append({'id': i, 'tag': tag, 'text': text[:12000]})
-            if len(semantic) == 12:
-                break
-        candidates = semantic or candidates
+                semantic_ids.append(i)
+                if len(semantic_ids) == 12:
+                    break
+            elif tag in ('section', 'div', 'p') and not semantic_ids and len(fallback_ids) < 12:
+                fallback_ids.append(i)
+        chosen_ids = semantic_ids or fallback_ids
+        if chosen_ids:
+            previews = d._collect_texts(chosen_ids, limit=12000)
+            candidates = [{'id': i, 'tag': d.nodes[i]['tag'], 'text': previews[i]} for i in chosen_ids]
     # Only images and iframes use scope membership. Other media are page-wide.
     roots = selected or [c['id'] for c in candidates]
-    scope = {j for i in roots for j in d.descendants(i)
+    scope = {j for j in _descendants_union(d, roots)
              if d.nodes[j]['tag'] in ('img', 'iframe')}
     for i,n in enumerate(d.nodes):
         a=n['attrs']; tag=n['tag']
         if tag=='img' and i in scope:
             r['images'].append({'url':a.get('data-src') or a.get('src'),'alt':a.get('alt'),'state':'not_understood'})
-        if tag in ('video','audio','mpvoice','mpvideo','mp-video') or (tag=='iframe' and (i in scope or 'video' in str(a).lower())):
-            media_url=a.get('data-src') or a.get('src')
+        if tag in MEDIA_TAGS or (tag=='iframe' and (i in scope or 'video' in str(a).lower())):
+            media_url=a.get('data-src') or a.get('src') or a.get('data-url')
             if not media_url:
                 media_url=next((d.nodes[j]['attrs'].get('src') for j in d.descendants(i) if d.nodes[j]['tag']=='source'),None)
-            query=urllib.parse.parse_qs(urllib.parse.urlparse(media_url or '').query)
-            media_id=a.get('vid') or a.get('data-vid') or a.get('data-mpvid') or a.get('voiceid') or (query.get('vid') or [None])[0]
+            try:
+                query=urllib.parse.parse_qs(urllib.parse.urlparse(media_url or '').query)
+            except ValueError:
+                query={}
+            media_id=(a.get('vid') or a.get('data-vid') or a.get('data-mpvid') or a.get('voiceid')
+                      or a.get('voice_encode_fileid') or a.get('data-id') or a.get('data-exportid')
+                      or a.get('data-feedid') or (query.get('vid') or [None])[0])
             r['media'].append({'kind':tag,'url':media_url,
                 'id':media_id,
                 'state':'not_understood','reason':'MEDIA_CONTENT_NOT_READ'})
@@ -251,16 +577,21 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
                 if isinstance(raw,dict):
                     audit['attempts']=raw['attempts'];raw=raw['text']
                     if raw is None: raise RuntimeError('all model routes failed')
-                answer=json.loads(raw.strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip())
-                plan=answer.get('tool_plan')
-                if plan is None:
+                answer=_parse_model_json(raw)
+                if 'tool_plan' in answer:
+                    plan=answer['tool_plan']
+                else:
                     # Backward-compatible with the previous bounded model contract.
                     plan={'node_ids':answer.get('node_ids',[]),'mode':'text'}
-                ids=plan.get('node_ids',[]) if isinstance(plan,dict) else []
-                available={c['id']:c for c in candidates}
-                if not isinstance(ids,list) or any(type(i) is not int or i not in available for i in ids): raise ValueError('invalid candidate selection')
+                validated=_validate_tool_plan(plan,candidates)
+                ids=validated['node_ids']
                 if unknown and ids:
-                    r['text']=run_generated_tool(plan,d,candidates,source); field='model_generated_tool'
+                    extracted=run_generated_tool(validated,d,candidates,source)
+                    if BLOCK.search(extracted):
+                        audit.update(status='blocked',selected_nodes=ids,tool_plan=plan,elapsed_seconds=round(time.monotonic()-started,2))
+                        r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+                        return r, False
+                    r['text']=extracted; field='model_generated_tool'
                 audit.update(status='succeeded',selected_nodes=ids,tool_plan=plan,diagnosis=str(answer.get('diagnosis',''))[:500],next_action=answer.get('next_action'))
             except Exception as exc:
                 audit.update(status='failed',error=type(exc).__name__)
@@ -271,7 +602,11 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
     r['content_status']='media_pending' if pending else 'text_complete' if r['text_ok'] else 'unknown_structure'
     r['content_complete']=r['text_ok'] and not pending
     r['ok']=r['content_complete']
-    return r
+    return r, bool(candidates)
+
+def extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
+    result, _ = _extract_page(source, status, allow_model, runner, model_timeout)
+    return result
 
 def usable(result, html_text):
     return bool(result.get('text_ok') or result.get('media') or result.get('images')) and not result.get('blocker_suspected')
@@ -280,16 +615,23 @@ def read_url(url, timeout=20, allow_model=True, model_timeout=55, process_media=
     parsed=urllib.parse.urlparse(url)
     if parsed.scheme!='https' or parsed.netloc!='mp.weixin.qq.com' or parsed.path not in ('/s','/s/') and not parsed.path.startswith('/s/'):
         return {'ok':False,'content_status':'blocked','error':'URL_NOT_WECHAT_MP','method':'blocked'}
+    saved=None
     for ua,method in [(DESKTOP_UA,'normal_fetch'),(WECHAT_UA,'wechat_ua_fallback')]:
+        has_candidates=False
         try:
             status,source=fetch(url,ua,timeout)
-            result=extract_page(source,status,allow_model=False)
+            result,has_candidates=_extract_page(source,status,allow_model=False)
         except Exception as exc:
             result={'ok':False,'error':type(exc).__name__,'content_status':'fetch_failed'}
             source='';status=None
         result['method']=method
-        if usable(result,source) or method=='wechat_ua_fallback': break
-    if source and allow_model and result['model_fallback']['status']=='disabled':
+        if usable(result,source): break
+        if method=='normal_fetch':
+            if source and not result.get('blocker_suspected') and result.get('content_status')!='fetch_failed' and has_candidates:
+                saved=(result,source,status,method)
+        elif saved and not result.get('blocker_suspected') and result.get('content_status')!='blocked' and not has_candidates:
+            result,source,status,method=saved
+    if source and allow_model and result.get('model_fallback',{}).get('status')=='disabled':
         result=extract_page(source,status,allow_model=True,model_timeout=model_timeout)
         result['method']=method
     if process_media and allow_model and source and result.get('media') and not result.get('blocker_suspected'):
