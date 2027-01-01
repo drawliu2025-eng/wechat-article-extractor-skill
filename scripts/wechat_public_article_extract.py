@@ -230,7 +230,7 @@ _LEAD_NOTICE = (
 _FOLLOW_NOTICE = (
     rf'(?:{_LEAD_NOTICE}|请稍后再试|付费后可(?:阅读|查看)全文|试读后可购买|请付费后查看|即可继续访问)'
 )
-_NOTICE_SEP = r'[\s，,。！!？?、；;：:·\-—]+'
+_NOTICE_SEP = r'[\s，,。！!？?、；;：:·\-—.]+'
 BLOCK = re.compile(
     rf'^{_LEAD_NOTICE}(?:{_NOTICE_SEP}{_FOLLOW_NOTICE})*[\s，,。！!？?.]*$'
 )
@@ -276,7 +276,8 @@ def _is_blocked(dom, title, msg_title):
         if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
             return True
     body_buf = []
-    body_line_flags = (False, 0, False)  # (in_quote, body_root, in_meta)
+    body_line_flags = (False, 0)  # (in_quote, body_root)
+    body_line_has_prose = False
     err_buf = []
     title_buf = []
     non_quote_prose_roots = set()
@@ -286,13 +287,15 @@ def _is_blocked(dom, title, msg_title):
     blocked = False
 
     def flush_body():
-        nonlocal body_line_flags, visible_count, first_visible, blocked
+        nonlocal body_line_flags, body_line_has_prose, visible_count, first_visible, blocked
         if not body_buf:
             return
         text = ''.join(body_buf).strip()
         body_buf.clear()
-        l_quote, l_root, l_meta = body_line_flags
-        body_line_flags = (False, 0, False)
+        l_quote, l_root = body_line_flags
+        had_prose = body_line_has_prose
+        body_line_flags = (False, 0)
+        body_line_has_prose = False
         if not text:
             return
         visible_count += 1
@@ -305,7 +308,7 @@ def _is_blocked(dom, title, msg_title):
             if BLOCK.match(text):
                 blocked = True
                 return
-            if not l_meta:
+            if had_prose:
                 non_quote_prose_roots.add(l_root)
 
     # Stack entry: (cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root)
@@ -325,7 +328,9 @@ def _is_blocked(dom, title, msg_title):
                         has_nl = len(piece) != len(part)
                         if piece:
                             if not body_buf:
-                                body_line_flags = (in_quote, body_root, in_meta)
+                                body_line_flags = (in_quote, body_root)
+                            if not in_quote and not in_meta and piece.strip():
+                                body_line_has_prose = True
                             body_buf.append(piece)
                         if has_nl:
                             flush_body()
@@ -333,7 +338,9 @@ def _is_blocked(dom, title, msg_title):
                                 break
                 elif collapsed:
                     if not body_buf:
-                        body_line_flags = (in_quote, body_root, in_meta)
+                        body_line_flags = (in_quote, body_root)
+                    if not in_quote and not in_meta and collapsed.strip():
+                        body_line_has_prose = True
                     body_buf.append(collapsed)
             continue
         tag = dom.nodes[cur]['tag']
@@ -382,8 +389,13 @@ def _is_blocked(dom, title, msg_title):
         if not child_header:
             if node_id in ('js_content', 'js_panel_like_title'):
                 child_root = cur
-            elif tag in ('article', 'main') and (body_root == 0 or dom.nodes[body_root]['attrs'].get('id') not in ('js_content', 'js_panel_like_title')):
-                child_root = cur
+            else:
+                root_tag = dom.nodes[body_root]['tag']
+                in_strong_root = (dom.nodes[body_root]['attrs'].get('id') or '') in ('js_content', 'js_panel_like_title')
+                if tag in ('article', 'main') and not in_strong_root:
+                    child_root = cur
+                elif tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
+                    child_root = cur
         if tag not in INLINE_TAGS:
             if in_err:
                 err_buf.append('\n')
@@ -667,7 +679,13 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
                 validated=_validate_tool_plan(plan,candidates)
                 ids=validated['node_ids']
                 if unknown and ids:
-                    r['text']=run_generated_tool(validated,d,candidates,source); field='model_generated_tool'
+                    extracted=run_generated_tool(validated,d,candidates,source)
+                    extracted_lines=[ln.strip() for ln in extracted.splitlines() if ln.strip()]
+                    if extracted_lines and all(BLOCK.match(ln) or ERROR_PAGE_ONLY.match(ln) for ln in extracted_lines):
+                        audit.update(status='blocked',selected_nodes=ids,tool_plan=plan,elapsed_seconds=round(time.monotonic()-started,2))
+                        r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+                        return r, False
+                    r['text']=extracted; field='model_generated_tool'
                 audit.update(status='succeeded',selected_nodes=ids,tool_plan=plan,diagnosis=str(answer.get('diagnosis',''))[:500],next_action=answer.get('next_action'))
             except Exception as exc:
                 audit.update(status='failed',error=type(exc).__name__)
