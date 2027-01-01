@@ -329,10 +329,18 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
         rc, payload, _, _ = _run_cli([(200, bare_body)], use_model=True, runner=_pick_all)
         self.assertEqual((rc, payload["content_status"], payload["ok"]), (0, "text_complete", True))
 
-        # R1 + S2 + T2 + T3: blockquote-only paywall body must still block across leading whitespace, meta spans, sibling fallback divs/sections.
+        # R1 + S2 + T2 + T3 + U1: blockquote-only paywall body must still block across leading whitespace, meta spans,
+        # sibling fallback divs/sections, and explicit #js_content / #js_panel_like_title / <article> nested inside <blockquote>.
         quote_only_samples = [
             "<blockquote>该文章为付费内容</blockquote>",
             "<div><blockquote><div>该文章为付费内容</div></blockquote></div>",
+            '<p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
+            '<p>相关推荐</p><blockquote><div id="js_panel_like_title">该文章为付费内容</div></blockquote>',
+            '<blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
+            '<div><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></div>',
+            '<article><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></article>',
+            '<p>相关推荐</p><blockquote><article>该文章为付费内容</article></blockquote>',
+            '<p>相关推荐</p><blockquote><div id="js_content"><span>该文章</span><wbr><span>为付费内容</span></div></blockquote>',
             '<h1 id="activity-name">题</h1><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
             '<div class="rich_media_meta_list">作者</div><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
             '<div id="js_content"><div class="rich_media_meta_list">作者</div><blockquote>该文章为付费内容</blockquote></div>',
