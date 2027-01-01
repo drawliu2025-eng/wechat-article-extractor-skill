@@ -39,8 +39,10 @@ class DOM(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.nodes = [{'tag':'root','attrs':{},'children':[]}]
         self.stack = [0]
+        self._text_cache = {}
         self.feed(source)
     def handle_starttag(self, tag, attrs):
+        if self._text_cache: self._text_cache.clear()
         n = len(self.nodes)
         self.nodes.append({'tag':tag,'attrs':dict(attrs),'children':[]})
         self.nodes[self.stack[-1]]['children'].append(n)
@@ -53,22 +55,51 @@ class DOM(HTMLParser):
             if self.nodes[self.stack[i]]['tag'] == tag:
                 del self.stack[i:]
                 break
-    def handle_data(self, value): self.nodes[self.stack[-1]]['children'].append(value)
+    def handle_data(self, value):
+        if self._text_cache: self._text_cache.clear()
+        self.nodes[self.stack[-1]]['children'].append(value)
     def text(self, idx):
-        node=self.nodes[idx]
-        if node['tag'] in self.EXCLUDE: return ''
-        return '\n'.join(self.text(c) if isinstance(c,int) else c for c in node['children']).strip()
+        if idx < 0: idx += len(self.nodes)
+        cache = self._text_cache
+        if idx in cache: return cache[idx]
+        if self.nodes[idx]['tag'] in self.EXCLUDE:
+            cache[idx] = ''
+            return ''
+        stack = [(idx, False)]
+        while stack:
+            cur, done = stack.pop()
+            if cur in cache: continue
+            if done:
+                cache[cur] = '\n'.join(
+                    cache[c] if isinstance(c, int) else c
+                    for c in self.nodes[cur]['children']
+                ).strip()
+                continue
+            node = self.nodes[cur]
+            if node['tag'] in self.EXCLUDE:
+                cache[cur] = ''
+                continue
+            stack.append((cur, True))
+            for child in reversed(node['children']):
+                if isinstance(child, int) and child not in cache:
+                    stack.append((child, False))
+        return cache[idx]
     def descendants(self, idx, skip_excluded=False):
-        node = self.nodes[idx]
-        if skip_excluded and node['tag'] in self.EXCLUDE:
-            return
-        yield idx
-        for child in node['children']:
-            if isinstance(child, int):
-                yield from self.descendants(child, skip_excluded)
+        stack = [idx]
+        while stack:
+            cur = stack.pop()
+            node = self.nodes[cur]
+            if skip_excluded and node['tag'] in self.EXCLUDE:
+                continue
+            yield cur
+            for child in reversed(node['children']):
+                if isinstance(child, int):
+                    stack.append(child)
     def excluded(self, idx):
         if 0 <= idx < len(self.nodes):
             return idx not in self.descendants(0, skip_excluded=True)
+
+MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
 
 BLOCK = re.compile(r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看')
 
@@ -177,7 +208,7 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
     if status is None or not 200 <= status < 300 or BLOCK.search(page_text[:5000]):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
         return r
-    selected=[i for i,n in enumerate(d.nodes) if n['attrs'].get('id') in ('js_content','js_panel_like_title')]
+    selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
     if not selected:
         # Parse quoted JS literals without evaluating arbitrary page JavaScript.
@@ -191,7 +222,7 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
     r['text']='\n'.join(d.text(i) for i in selected).strip()
     if selected and not r['text']:
         # Empty text may still be a real media container; keep it only if it contains media.
-        has_media=any(d.nodes[j]['tag'] in ('img','video','audio','mpvoice','mpvideo','mp-video','iframe') for i in selected for j in d.descendants(i))
+        has_media=any(d.nodes[j]['tag'] in ('img','iframe',*MEDIA_TAGS) for i in selected for j in d.descendants(i))
         if not has_media: selected=[]; field=None
     candidates=[]
     if not selected:
@@ -219,12 +250,14 @@ def extract_page(source, status=200, allow_model=True, runner=None, model_timeou
         a=n['attrs']; tag=n['tag']
         if tag=='img' and i in scope:
             r['images'].append({'url':a.get('data-src') or a.get('src'),'alt':a.get('alt'),'state':'not_understood'})
-        if tag in ('video','audio','mpvoice','mpvideo','mp-video') or (tag=='iframe' and (i in scope or 'video' in str(a).lower())):
-            media_url=a.get('data-src') or a.get('src')
+        if tag in MEDIA_TAGS or (tag=='iframe' and (i in scope or 'video' in str(a).lower())):
+            media_url=a.get('data-src') or a.get('src') or a.get('data-url')
             if not media_url:
                 media_url=next((d.nodes[j]['attrs'].get('src') for j in d.descendants(i) if d.nodes[j]['tag']=='source'),None)
             query=urllib.parse.parse_qs(urllib.parse.urlparse(media_url or '').query)
-            media_id=a.get('vid') or a.get('data-vid') or a.get('data-mpvid') or a.get('voiceid') or (query.get('vid') or [None])[0]
+            media_id=(a.get('vid') or a.get('data-vid') or a.get('data-mpvid') or a.get('voiceid')
+                      or a.get('voice_encode_fileid') or a.get('data-id') or a.get('data-exportid')
+                      or a.get('data-feedid') or (query.get('vid') or [None])[0])
             r['media'].append({'kind':tag,'url':media_url,
                 'id':media_id,
                 'state':'not_understood','reason':'MEDIA_CONTENT_NOT_READ'})
