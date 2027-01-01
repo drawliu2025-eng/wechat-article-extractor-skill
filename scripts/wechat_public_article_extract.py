@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import urllib.parse
+from collections import deque
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -58,44 +59,134 @@ class DOM(HTMLParser):
     def handle_data(self, value):
         if self._text_cache: self._text_cache.clear()
         self.nodes[self.stack[-1]]['children'].append(value)
+    def _merge_children(self, children, results):
+        if not children:
+            return deque()
+        items = [results.pop(c) if isinstance(c, int) else c for c in children]
+        best = -1
+        best_len = -1
+        for k, item in enumerate(items):
+            if isinstance(item, deque) and len(item) > best_len:
+                best = k
+                best_len = len(item)
+        if best < 0:
+            dq = deque()
+            for k, item in enumerate(items):
+                if k:
+                    dq.append('\n')
+                dq.append(item)
+        else:
+            dq = items[best]
+            for k in range(best - 1, -1, -1):
+                dq.appendleft('\n')
+                item = items[k]
+                if isinstance(item, deque):
+                    dq.extendleft(reversed(item))
+                else:
+                    dq.appendleft(item)
+            for k in range(best + 1, len(items)):
+                dq.append('\n')
+                item = items[k]
+                if isinstance(item, deque):
+                    dq.extend(item)
+                else:
+                    dq.append(item)
+        while dq:
+            s = dq[0].lstrip()
+            if s:
+                dq[0] = s
+                break
+            dq.popleft()
+        while dq:
+            s = dq[-1].rstrip()
+            if s:
+                dq[-1] = s
+                break
+            dq.pop()
+        return dq
+    def _collect_texts(self, roots, limit=None):
+        cache = self._text_cache
+        wanted = set(roots)
+        out = {}
+        for root in roots:
+            if root in out:
+                continue
+            if root in cache:
+                out[root] = ''
+                continue
+            if self.nodes[root]['tag'] in self.EXCLUDE:
+                cache[root] = ''
+                out[root] = ''
+                continue
+            results = {}
+            stack = [(root, False)]
+            while stack:
+                cur, done = stack.pop()
+                if done:
+                    dq = self._merge_children(self.nodes[cur]['children'], results)
+                    if not dq:
+                        cache[cur] = ''
+                    if cur in wanted and cur not in out:
+                        if limit is None:
+                            out[cur] = ''.join(dq)
+                        else:
+                            parts = []
+                            total = 0
+                            for piece in dq:
+                                if total + len(piece) >= limit:
+                                    parts.append(piece[:limit - total])
+                                    break
+                                parts.append(piece)
+                                total += len(piece)
+                            out[cur] = ''.join(parts)
+                    results[cur] = dq
+                    continue
+                if cur in cache:
+                    results[cur] = deque()
+                    if cur in wanted:
+                        out[cur] = ''
+                    continue
+                node = self.nodes[cur]
+                if node['tag'] in self.EXCLUDE:
+                    cache[cur] = ''
+                    results[cur] = deque()
+                    if cur in wanted:
+                        out[cur] = ''
+                    continue
+                stack.append((cur, True))
+                for child in reversed(node['children']):
+                    if isinstance(child, int):
+                        stack.append((child, False))
+        return out
+    def _nonempty_flags(self):
+        flags = bytearray(len(self.nodes))
+        stack = [(0, False)]
+        while stack:
+            cur, done = stack.pop()
+            if done:
+                node = self.nodes[cur]
+                for c in node['children']:
+                    if (flags[c] if isinstance(c, int) else bool(c.strip())):
+                        flags[cur] = 1
+                        break
+                continue
+            node = self.nodes[cur]
+            if node['tag'] in self.EXCLUDE:
+                continue
+            stack.append((cur, True))
+            for child in reversed(node['children']):
+                if isinstance(child, int):
+                    stack.append((child, False))
+        return flags
     def text(self, idx):
         n = len(self.nodes)
         if idx < -n or idx >= n:
             raise IndexError('node index out of range')
         if idx < 0:
             idx += n
-        cache = self._text_cache
-        if idx in cache:
-            return cache[idx]
-        if self.nodes[idx]['tag'] in self.EXCLUDE:
-            cache[idx] = ''
-            return ''
-        results = {}
-        stack = [(idx, False)]
-        while stack:
-            cur, done = stack.pop()
-            if done:
-                val = '\n'.join(
-                    results.pop(c) if isinstance(c, int) else c
-                    for c in self.nodes[cur]['children']
-                ).strip()
-                if not val:
-                    cache[cur] = ''
-                results[cur] = val
-                continue
-            if cur in cache:
-                results[cur] = ''
-                continue
-            node = self.nodes[cur]
-            if node['tag'] in self.EXCLUDE:
-                cache[cur] = ''
-                results[cur] = ''
-                continue
-            stack.append((cur, True))
-            for child in reversed(node['children']):
-                if isinstance(child, int):
-                    stack.append((child, False))
-        return results[idx]
+        if idx in self._text_cache:
+            return self._text_cache[idx]
+        return self._collect_texts([idx])[idx]
     def descendants(self, idx, skip_excluded=False):
         stack = [idx]
         while stack:
@@ -114,76 +205,32 @@ class DOM(HTMLParser):
 MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
 
 BLOCK = re.compile(
-    r'^(?:当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
-    r'该内容已被发布者删除|该内容已被删除|该文章为付费内容|'
-    r'此?内容因违规无法查看|请登录后查看)'
-    r'(?:即可继续访问|链接|全文)?'
-    r'(?:[。！!？?.]*|[，,。.！!？?：:\s].{0,60})$'
+    r'^(?:'
+    r'当前环境异常(?:[，,]\s*完成验证后(?:即可继续访问)?)?'
+    r'|完成验证后(?:即可继续访问)?'
+    r'|请在微信客户端打开(?:链接)?'
+    r'|访问过于频繁(?:[，,]\s*请稍后再试)?'
+    r'|该内容已被(?:发布者)?删除'
+    r'|该文章为付费内容(?:[，,]\s*(?:付费后可(?:阅读|查看)全文|试读后可购买|请付费后查看))?'
+    r'|此?内容因违规无法查看'
+    r'|请登录后查看(?:全文)?'
+    r')[。！!？?.]*$'
 )
 ERROR_CONTAINER_BLOCK = re.compile(
     r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|'
     r'该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
     r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
 )
-ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错)(?:[，,。.！!？?：:\s].{0,40})?$')
-INLINE_TAGS = {'a','abbr','b','cite','code','em','font','i','label','mark','q','s','small','span','strong','sub','sup','u'}
+ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错(?:[，,]\s*请稍后再试)?)[。！!？?.]*$')
+META_AREA_RE = re.compile(r'(?:^|_|-)(?:meta|author|profile|copyright|publish|time|account)(?:$|_|-)', re.I)
+LINE_SEPS = '\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029'
+INLINE_TAGS = {
+    'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'del', 'dfn', 'em',
+    'font', 'i', 'ins', 'kbd', 'label', 'mark', 'q', 'rb', 'rp', 'rt', 'rtc',
+    'ruby', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'time', 'u',
+    'var', 'wbr',
+}
 TITLE_EXCLUDE = DOM.EXCLUDE - {'header'}
-
-def _visible_lines(dom, root=0, exclude=None):
-    skip = dom.EXCLUDE if exclude is None else exclude
-    lines = []
-    buf = []
-    line_quote = False
-    line_title = False
-    def flush():
-        nonlocal line_quote, line_title
-        if buf:
-            text = ''.join(buf).strip()
-            buf.clear()
-            if text:
-                lines.append((text, line_quote, line_title))
-        line_quote = False
-        line_title = False
-    stack = [(root, False, False, False, False)]
-    while stack:
-        cur, closing, in_pre, in_quote, in_title = stack.pop()
-        if closing is None:
-            if in_pre:
-                for part in cur.splitlines(keepends=True):
-                    has_nl = part.endswith(('\n', '\r'))
-                    piece = part.rstrip('\r\n')
-                    if piece:
-                        if not buf:
-                            line_quote, line_title = in_quote, in_title
-                        buf.append(piece)
-                    if has_nl:
-                        flush()
-            else:
-                if '\n' in cur or '\r' in cur:
-                    cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
-                if cur:
-                    if not buf:
-                        line_quote, line_title = in_quote, in_title
-                    buf.append(cur)
-            continue
-        tag = dom.nodes[cur]['tag']
-        if closing:
-            if tag not in INLINE_TAGS:
-                flush()
-            continue
-        if tag in skip:
-            continue
-        if tag not in INLINE_TAGS:
-            flush()
-        child_pre = in_pre or tag == 'pre'
-        child_quote = in_quote or tag == 'blockquote'
-        child_title = in_title or tag == 'title'
-        stack.append((cur, True, child_pre, child_quote, child_title))
-        for child in reversed(dom.nodes[cur]['children']):
-            stack.append((child, False, child_pre, child_quote, child_title) if isinstance(child, int)
-                         else (child, None, child_pre, child_quote, child_title))
-    flush()
-    return lines
 
 def _script_text(dom):
     chunks = []
@@ -203,42 +250,147 @@ def _script_text(dom):
     return '\n'.join(chunks)
 
 def _is_blocked(dom, title, msg_title):
-    meta_titles = [t.strip() for t in (title, msg_title) if t and t.strip()]
-    stack = [0]
-    while stack:
-        i = stack.pop()
-        node = dom.nodes[i]
-        tag = node['tag']
+    for t in (title, msg_title):
+        t = (t or '').strip()
+        if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
+            return True
+    buf = []
+    # Flags captured for current line buffer: (in_err, in_title, in_header, in_quote, in_js, in_sem, in_meta)
+    line_flags = (False, False, False, False, False, False, False)
+    has_js_body = False
+    has_sem_body = False
+    non_quote_js = False
+    non_quote_sem = False
+    non_quote_plain = False
+    quote_blocks = []
+    visible_count = 0
+    first_visible = ''
+    blocked = False
+
+    def flush():
+        nonlocal line_flags, non_quote_js, non_quote_sem, non_quote_plain, visible_count, first_visible, blocked
+        if not buf:
+            return
+        text = ''.join(buf).strip()
+        buf.clear()
+        l_err, l_title, l_header, l_quote, l_js, l_sem, l_meta = line_flags
+        line_flags = (False, False, False, False, False, False, False)
+        if not text:
+            return
+        if l_err and ERROR_CONTAINER_BLOCK.search(text):
+            blocked = True
+            return
+        if l_title and (BLOCK.match(text) or ERROR_PAGE_ONLY.match(text)):
+            blocked = True
+            return
+        if l_header:
+            return
+        visible_count += 1
+        if visible_count == 1:
+            first_visible = text
+        if l_quote:
+            if BLOCK.match(text):
+                quote_blocks.append((l_js, l_sem))
+        else:
+            if BLOCK.match(text):
+                blocked = True
+                return
+            if l_js:
+                non_quote_js = True
+            if l_sem:
+                non_quote_sem = True
+            if not l_title and not l_meta:
+                non_quote_plain = True
+
+    # Stack tuple: (cur, closing, flags_tuple, in_pre, boundary_flush)
+    init_flags = (False, False, False, False, False, False, False)
+    stack = [(0, False, init_flags, False, False)]
+    while stack and not blocked:
+        cur, closing, flags, in_pre, bflush = stack.pop()
+        if closing is None:
+            if in_pre:
+                for part in cur.splitlines(keepends=True):
+                    piece = part.rstrip(LINE_SEPS)
+                    has_nl = len(piece) != len(part)
+                    if piece:
+                        if not buf:
+                            line_flags = flags
+                        buf.append(piece)
+                    if has_nl:
+                        flush()
+                        if blocked:
+                            break
+            else:
+                if '\n' in cur or '\r' in cur:
+                    cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
+                if cur:
+                    if not buf:
+                        line_flags = flags
+                    buf.append(cur)
+            continue
+        tag = dom.nodes[cur]['tag']
+        if closing:
+            if bflush or tag not in INLINE_TAGS:
+                flush()
+            continue
         if tag in TITLE_EXCLUDE:
             continue
-        attrs = node['attrs']
+        attrs = dom.nodes[cur]['attrs']
         node_id = attrs.get('id') or ''
-        classes = (attrs.get('class') or '').split()
-        if node_id == 'js_global_error_msg' or any(c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes):
-            joined = '\n'.join(line for line, _, _ in _visible_lines(dom, i, exclude=TITLE_EXCLUDE))
-            if ERROR_CONTAINER_BLOCK.search(joined):
-                return True
+        cls_raw = attrs.get('class') or ''
+        classes = cls_raw.split() if cls_raw else ()
         if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
             val = (attrs.get('content') or '').strip()
-            if val:
-                meta_titles.append(val)
-        elif node_id == 'activity-name' or 'rich_media_title' in classes:
-            val = ' '.join(line for line, _, _ in _visible_lines(dom, i, exclude=TITLE_EXCLUDE)).strip()
-            if val:
-                meta_titles.append(val)
-        for child in reversed(node['children']):
-            if isinstance(child, int):
-                stack.append(child)
-    if any(BLOCK.match(t) or ERROR_PAGE_ONLY.match(t) for t in meta_titles):
+            if val and (BLOCK.match(val) or ERROR_PAGE_ONLY.match(val)):
+                return True
+        is_err = node_id == 'js_global_error_msg' or any(
+            c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes
+        )
+        is_title = tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes
+        is_js = node_id in ('js_content', 'js_panel_like_title')
+        is_sem = tag in ('article', 'main')
+        is_meta = bool((node_id and META_AREA_RE.search(node_id)) or any(META_AREA_RE.search(c) for c in classes))
+        in_err, in_title, in_header, in_quote, in_js, in_sem, in_meta = flags
+        if is_js and not in_header:
+            has_js_body = True
+        if is_sem and not in_header:
+            has_sem_body = True
+        child_flags = (
+            in_err or is_err,
+            in_title or is_title,
+            in_header or tag == 'header',
+            in_quote or tag == 'blockquote',
+            in_js or is_js,
+            in_sem or is_sem,
+            in_meta or is_meta,
+        )
+        child_pre = in_pre or tag == 'pre'
+        child_bflush = (is_err and not in_err) or (is_title and not in_title)
+        if child_bflush or tag not in INLINE_TAGS:
+            flush()
+            if blocked:
+                return True
+        stack.append((cur, True, child_flags, child_pre, child_bflush))
+        for child in reversed(dom.nodes[cur]['children']):
+            stack.append((child, False, child_flags, child_pre, False) if isinstance(child, int)
+                         else (child, None, child_flags, child_pre, False))
+    flush()
+    if blocked:
         return True
-    lines = _visible_lines(dom)
-    has_non_quote_body = any(not in_quote and not in_title for _, in_quote, in_title in lines)
-    for line, in_quote, _ in lines:
-        if in_quote and has_non_quote_body:
-            continue
-        if BLOCK.match(line):
+    for q_js, q_sem in quote_blocks:
+        if q_js:
+            has_prose = non_quote_js
+        elif q_sem:
+            has_prose = non_quote_sem
+        elif has_js_body:
+            has_prose = non_quote_js
+        elif has_sem_body:
+            has_prose = non_quote_sem
+        else:
+            has_prose = non_quote_plain
+        if not has_prose:
             return True
-    return len(lines) == 1 and bool(ERROR_PAGE_ONLY.match(lines[0][0]))
+    return visible_count == 1 and bool(ERROR_PAGE_ONLY.match(first_visible))
 
 def model_runner(prompt, timeout=55, images=None):
     # Existing native provider first; existing authenticated Codex as bounded fallback.
@@ -428,21 +580,23 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
     candidates=[]
     if not selected:
         # Late semantic nodes outrank even a full list of fallback paragraphs.
-        semantic = []
+        nonempty = d._nonempty_flags()
+        semantic_ids = []
+        fallback_ids = []
         for i in d.descendants(0, skip_excluded=True):
+            if not nonempty[i]:
+                continue
             tag = d.nodes[i]['tag']
             if tag in ('article', 'main'):
-                target = semantic
-            elif tag in ('section', 'div', 'p') and not semantic and len(candidates) < 12:
-                target = candidates
-            else:
-                continue
-            text = d.text(i)
-            if text:
-                target.append({'id': i, 'tag': tag, 'text': text[:12000]})
-            if len(semantic) == 12:
-                break
-        candidates = semantic or candidates
+                semantic_ids.append(i)
+                if len(semantic_ids) == 12:
+                    break
+            elif tag in ('section', 'div', 'p') and not semantic_ids and len(fallback_ids) < 12:
+                fallback_ids.append(i)
+        chosen_ids = semantic_ids or fallback_ids
+        if chosen_ids:
+            previews = d._collect_texts(chosen_ids, limit=12000)
+            candidates = [{'id': i, 'tag': d.nodes[i]['tag'], 'text': previews[i]} for i in chosen_ids]
     # Only images and iframes use scope membership. Other media are page-wide.
     roots = selected or [c['id'] for c in candidates]
     scope = {j for i in roots for j in d.descendants(i)
