@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import MagicMock, patch
 import urllib.request
@@ -102,6 +103,20 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
         self.assertEqual(seen[11]["text"].count("甲"), 1989)
         self.assertEqual(res["content_status"], "text_complete")
 
+    def test_wide_js_content_tracemalloc_peak_bounded(self):
+        # S5: 4,000 <p> leaves inside #js_content must avoid per-leaf deque overhead.
+        doc = '<div id="js_content">' + "<p>这是一段正文</p>" * 4000 + "</div>"
+        reader.extract_page(doc, allow_model=False)
+        tracemalloc.start()
+        try:
+            res = reader.extract_page(doc, allow_model=False)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(res["content_status"], "text_complete")
+        self.assertEqual(res["text"].count("这是一段正文"), 4000)
+        self.assertLessEqual(peak, 3_500_000)
+
     def test_malformed_media_url_preserves_readable_text(self):
         html_doc = '<div id="js_content">正常正文<mp-common-videosnap data-url="https://["></mp-common-videosnap></div>'
         rc, payload, fetches, models = _run_cli([(200, html_doc)], use_model=True)
@@ -151,6 +166,8 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<title>微信公众平台</title><div class="global_error_msg">链接<span>已过期</span></div><div id="js_content"></div>',
             '<div class="global_error_msg">链接<wbr>已过期</div><div id="js_content">试读</div>',
             '<div class="weui-msg"><h2 class="weui-msg__title">链接已过期</h2></div>',
+            '<div class="weui-msg">链接<span class="rich_media_title">已过期</span></div><div id="js_content">试读</div>',
+            '<h1 id="activity-name">该文章为<span class="weui-msg__title">付费内容</span></h1><div id="js_content">试读</div>',
             '<div class="weui-msg__title">链接<b>已过期</b></div><div id="js_content">试读</div>',
             '<div class="weui-msg__title">链接<bdi>已过期</bdi></div><div id="js_content">试读</div>',
             '<div id="js_global_error_msg">系统出错，请稍后再试</div>',
@@ -201,9 +218,28 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(models, 0)
 
     def test_suffixed_login_and_verification_notices_with_punctuation_block(self):
-        for notice in ("请登录后查看全文。", "完成验证后即可继续访问。", "请在微信客户端打开链接。", "请登录后查看全文"):
+        for notice in (
+            "请登录后查看全文。",
+            "完成验证后即可继续访问。",
+            "请在微信客户端打开链接。",
+            "请登录后查看全文",
+            "当前环境异常。完成验证后即可继续访问",
+            "当前环境异常。完成验证后即可继续访问。",
+            "该文章为付费内容。请登录后查看全文。",
+            "当前环境异常\n完成验证后即可继续访问",
+        ):
             with self.subTest(notice=notice):
                 rc, payload, _, models = _run_cli([(200, f"<div id=js_content>试读<p>{notice}</p></div>")], use_model=True)
+                self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
+
+        # S1 multi-phrase notices in headings, sole body, and <article> candidates.
+        for html_doc in (
+            "<h1>当前环境异常。完成验证后即可继续访问</h1><div id=js_content>试读</div>",
+            "<div id=js_content>当前环境异常。完成验证后即可继续访问。</div>",
+            "<article>该文章为付费内容。请登录后查看全文。</article>",
+        ):
+            with self.subTest(html=html_doc):
+                rc, payload, _, models = _run_cli([(200, html_doc)], use_model=True)
                 self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
         rc, payload, _, models = _run_cli([(200, "<div id=js_content><p>请登录后查看全文是常见提示。</p></div>")], use_model=True)
@@ -236,6 +272,8 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<title>元数据教程</title><div id="js_content">示例 <code>msg_title="该文章为付费内容"</code> 的含义</div>',
             '<div id="js_content"><p>付费提示写作</p><blockquote>该文章为付费内容</blockquote><p>请看分析</p></div>',
             '<h1 id="activity-name">系统出错？三步帮你修复</h1><div id="js_content">排查流程</div>',
+            '<header><h1 id="activity-name">系统出错？<br>三步帮你修复</h1></header><div id="js_content">排查流程</div>',
+            '<h1 id="activity-name">系统出错？<br>三步帮你修复</h1><div id="js_content">排查流程</div>',
             '<div id="js_content"><p>请登录后查看全文。这句话经常出现在网页里。</p></div>',
         ]
         for html_doc in samples:
@@ -245,12 +283,15 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(payload["content_status"], "text_complete")
                 self.assertEqual(models, 0)
 
-        # R1: blockquote-only paywall body must still block even when page title / author meta exists outside body.
+        # R1 + S2: blockquote-only paywall body must still block even when title, author/meta inside body, or sibling <article> exists.
         quote_only_samples = [
             "<blockquote>该文章为付费内容</blockquote>",
             '<h1 id="activity-name">题</h1><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
             '<div class="rich_media_meta_list">作者</div><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
+            '<div id="js_content"><div class="rich_media_meta_list">作者</div><blockquote>该文章为付费内容</blockquote></div>',
+            '<div id="js_content"><h1 id="activity-name">正常标题</h1><blockquote>该文章为付费内容</blockquote></div>',
             '<h1 id="activity-name">题</h1><div class="author">作者</div><article><blockquote>该文章为付费内容</blockquote></article>',
+            '<article><blockquote>该文章为付费内容</blockquote></article><article>相关推荐</article>',
         ]
         for html_doc in quote_only_samples:
             with self.subTest(quote_only=html_doc):
