@@ -378,6 +378,8 @@ def _is_blocked(dom, title, msg_title, roots=None):
                     title_buf.append(' ')
                 if not in_header and not in_title:
                     flush_body()
+            elif roots is not None and cur in wanted and not in_header and not in_title:
+                flush_body()
             if is_err_root:
                 if ERROR_CONTAINER_BLOCK.search(''.join(err_buf)):
                     blocked = True
@@ -418,7 +420,7 @@ def _is_blocked(dom, title, msg_title, roots=None):
             else:
                 root_tag = dom.nodes[body_root]['tag']
                 in_strong_root = (dom.nodes[body_root]['attrs'].get('id') or '') in ('js_content', 'js_panel_like_title')
-                if tag in ('article', 'main') and not in_strong_root:
+                if tag in ('article', 'main') and not in_strong_root and not (in_quote and root_tag in ('article', 'main')):
                     child_root = cur
                 elif not in_quote and tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
                     child_root = cur
@@ -615,6 +617,10 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
         return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
+    if selected and (any(d.nodes[i]['tag'] in INLINE_TAGS for i in selected) or any(n['tag'] == 'blockquote' for n in d.nodes)):
+        if _is_blocked(d, '', '', roots=selected):
+            r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+            return r, False
     if not selected:
         # Parse quoted JS literals without evaluating arbitrary page JavaScript.
         match=re.search(r'\bcontent_noencode\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1\s*;',source,re.S)
@@ -622,7 +628,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             fragment=_decode_js_string(match.group(1), match.group(2))
             if fragment is not None:
                 d=DOM(html.unescape(fragment))
-                if _is_blocked(d, '', ''):
+                if _is_blocked(d, '', '', roots=[0]):
                     r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                     return r, False
                 selected=[0]; field='content_noencode'
