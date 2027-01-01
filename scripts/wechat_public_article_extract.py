@@ -80,7 +80,7 @@ class DOM(HTMLParser):
                 long_str = k
                 long_len = len(item)
         if best < 0:
-            if long_str < 0 or n > 8:
+            if long_str < 0:
                 return '\n'.join(items).strip()
             best = long_str
             dq = deque([items[best]])
@@ -250,7 +250,8 @@ def _script_text(dom):
     return '\n'.join(chunks)
 
 def _is_blocked(dom, title, msg_title):
-    for t in (title, msg_title):
+    titles = (title, *(msg_title if isinstance(msg_title, (list, tuple)) else (msg_title,)))
+    for t in titles:
         t = ' '.join((t or '').split())
         if t and BLOCK.search(t):
             return True
@@ -457,6 +458,19 @@ def run_generated_tool(plan, dom, candidates, source):
         raise ValueError('tool_plan_empty')
     return text
 
+def _descendants_union(dom, roots):
+    seen = set()
+    stack = list(reversed(roots))
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        yield cur
+        for child in reversed(dom.nodes[cur]['children']):
+            if isinstance(child, int) and child not in seen:
+                stack.append(child)
+
 def _extract_page(source, status=200, allow_model=True, runner=None, model_timeout=55):
     d=DOM(source)
     r={'ok':False,'text_ok':False,'content_complete':False,'content_status':'unknown_structure',
@@ -464,15 +478,18 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
        'model_fallback':{'triggered':False,'status':'not_needed'},'blocker_suspected':False}
     title=next((d.text(i) for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['tag']=='title'),'')
     script_src=_script_text(d)
-    msg_title_match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',script_src,re.S)
-    msg_title=html.unescape(msg_title_match.group(2)) if msg_title_match else ''
+    msg_titles=[]
+    for m in re.finditer(r'\bmsg_title\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1',script_src,re.S):
+        decoded=_decode_js_string(m.group(1), m.group(2))
+        msg_titles.append(html.unescape(decoded if decoded is not None else m.group(2)))
+    msg_title=msg_titles[-1] if msg_titles else ''
     if not title:
         title=msg_title
     r['title']=title or None
     for key,var in [('account','nickname'),('publish_time_raw','ct')]:
         match=re.search(r'\b'+var+r'\s*=\s*([\'"])(.*?)\1',source,re.S)
         r[key]=html.unescape(match.group(2)) if match else None
-    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_title):
+    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_titles):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
         return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
@@ -488,10 +505,12 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
                     r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                     return r, False
                 selected=[0]; field='content_noencode'
-    r['text']='\n'.join(d.text(i) for i in selected).strip()
+    if selected:
+        texts=d._collect_texts(selected)
+        r['text']='\n'.join(texts[i] for i in selected).strip()
     if selected and not r['text']:
         # Empty text may still be a real media container; keep it only if it contains media.
-        has_media=any(d.nodes[j]['tag'] in ('img','iframe',*MEDIA_TAGS) for i in selected for j in d.descendants(i))
+        has_media=any(d.nodes[j]['tag'] in ('img','iframe',*MEDIA_TAGS) for j in _descendants_union(d, selected))
         if not has_media: selected=[]; field=None
     candidates=[]
     if not selected:
@@ -515,7 +534,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             candidates = [{'id': i, 'tag': d.nodes[i]['tag'], 'text': previews[i]} for i in chosen_ids]
     # Only images and iframes use scope membership. Other media are page-wide.
     roots = selected or [c['id'] for c in candidates]
-    scope = {j for i in roots for j in d.descendants(i)
+    scope = {j for j in _descendants_union(d, roots)
              if d.nodes[j]['tag'] in ('img', 'iframe')}
     for i,n in enumerate(d.nodes):
         a=n['attrs']; tag=n['tag']
