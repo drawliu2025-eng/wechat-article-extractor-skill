@@ -150,7 +150,7 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
                 chars += len(val)
             return val
 
-        with mock.patch.object(reader.DOM, "_merge_children", counting_merge):
+        with patch.object(reader.DOM, "_merge_children", counting_merge):
             deep9 = ("<div>" + "<span>甲</span>" * 8) * 1000 + "<p>乙</p>" + "</div>" * 1000
             text9 = reader.DOM(deep9).text(0)
             self.assertEqual(len(text9), 16001)
