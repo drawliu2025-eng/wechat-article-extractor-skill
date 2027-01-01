@@ -16,6 +16,28 @@ import urllib.request
 PYTHON = Path.home()/'.local/share/wechat-media-venv/bin/python'
 MAX_BYTES = 30_000_000
 MAX_DURATION = 900
+PUBLIC_MEDIA_HOSTS = frozenset({'mpvideo.qpic.cn'})
+
+def _validate_public_media_url(url, *, allow_http=False, error='MEDIA_URL_NOT_ALLOWED'):
+    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 for c in url):
+        raise ValueError(error)
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in (('http', 'https') if allow_http else ('https',)):
+        raise ValueError(error)
+    if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+        raise ValueError(error)
+    hostname = (parsed.hostname or '').lower()
+    if hostname not in PUBLIC_MEDIA_HOSTS:
+        raise ValueError(error)
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    default_port = 80 if scheme == 'http' else 443
+    if port not in (None, default_port):
+        raise ValueError(error)
+    return urllib.parse.urlunsplit(parsed._replace(scheme='https', netloc=hostname))
 
 def js_literal(value):
     return html.unescape(re.sub(r'\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)',
@@ -29,9 +51,10 @@ def video_sources(source):
         part=source[m.end():hits[i+1].start() if i+1<len(hits) else len(source)]
         variants=[]
         for match in re.finditer(r"url:\s*'([^']+\.mp4[^']*)'",part):
-            url=js_literal(match[1]);parsed=urllib.parse.urlsplit(url)
-            if parsed.scheme not in ('http','https') or parsed.hostname!='mpvideo.qpic.cn' or parsed.username or parsed.password: continue
-            url=urllib.parse.urlunsplit(parsed._replace(scheme='https'))
+            try:
+                url=_validate_public_media_url(js_literal(match[1]),allow_http=True)
+            except ValueError:
+                continue
             # Use the nearest explicit size in the same rendition, not a guess.
             before=part[max(0,match.start()-1500):match.start()]
             sizes=re.findall(r"filesize:\s*'(\d+)'",before)
@@ -42,15 +65,15 @@ def video_sources(source):
 
 class PublicMediaRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,req,fp,code,msg,headers,newurl):
-        p=urllib.parse.urlsplit(newurl)
-        if p.scheme!='https' or p.hostname!='mpvideo.qpic.cn': raise ValueError('MEDIA_REDIRECT_NOT_PUBLIC_CDN')
+        newurl=_validate_public_media_url(newurl,error='MEDIA_REDIRECT_NOT_PUBLIC_CDN')
         return super().redirect_request(req,fp,code,msg,headers,newurl)
 
 def download(url,path,timeout):
     started=time.monotonic()
+    url=_validate_public_media_url(url,error='MEDIA_HOST_NOT_ALLOWED')
     request=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0','Referer':'https://mp.weixin.qq.com/'})
     with urllib.request.build_opener(PublicMediaRedirect).open(request,timeout=min(20,timeout)) as response:
-        if urllib.parse.urlsplit(response.url).hostname!='mpvideo.qpic.cn': raise ValueError('MEDIA_HOST_NOT_ALLOWED')
+        _validate_public_media_url(response.url,error='MEDIA_HOST_NOT_ALLOWED')
         total=0
         with path.open('wb') as f:
             while chunk:=response.read(256*1024):
@@ -112,13 +135,15 @@ def analyze(result,source,runner,timeout=600,max_items=2,local_files=None):
                     if not answer.get('text'):raise RuntimeError('VIDEO_VISION_MODEL_FAILED')
                     text=answer['text'].strip().removeprefix('```json').removeprefix('```').removesuffix('```').strip()
                     vision=json.loads(text)
-                    if not isinstance(vision.get('summary'),str) or not vision['summary'].strip():raise ValueError('INVALID_VISION_RESULT')
+                    if not isinstance(vision,dict) or not isinstance(vision.get('summary'),str) or not vision['summary'].strip():raise ValueError('INVALID_VISION_RESULT')
                     observations=vision.get('observations')
                     times=data['visual'].get('timestamps',[])
                     if not isinstance(observations,list) or not observations:raise ValueError('NO_FRAME_EVIDENCE')
                     for obs in observations:
+                        if not isinstance(obs,dict):raise ValueError('INVALID_FRAME_EVIDENCE')
                         t=obs.get('time_seconds')
-                        if not isinstance(t,(int,float)) or not any(abs(t-v)<1 for v in times) or not isinstance(obs.get('text'),str):raise ValueError('INVALID_FRAME_TIMESTAMP')
+                        if isinstance(t,bool) or not isinstance(t,(int,float)) or not any(abs(t-v)<1 for v in times):raise ValueError('INVALID_FRAME_TIMESTAMP')
+                        if not isinstance(obs.get('text'),str) or not obs['text'].strip():raise ValueError('INVALID_FRAME_EVIDENCE')
                     job['visual'].update(status='sampled_understood',summary=vision['summary'],observations=observations,limitations=vision.get('limitations'))
                 job['visual'].pop('sheet',None)
                 audio_ok=job['audio'].get('status')=='transcribed'
