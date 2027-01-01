@@ -118,15 +118,26 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
         self.assertLessEqual(peak, 2_700_000)
 
     def test_shared_deep_ancestors_with_many_sibling_anchors_stay_linear(self):
-        # Z2 + AA2: N nested <div>s with N sibling anchors AND N nested anchors must both run in single-pass O(N).
+        # Z2 + AA2 + AB3: shared deep ancestors, nested anchors, and many sibling inline anchors stay O(N).
         n = 1000
         doc = "<div>" * n + '<div id="js_content">甲</div>' * n + "</div>" * n
         res = reader.extract_page(doc, allow_model=False)
         self.assertEqual(res["content_status"], "text_complete")
         self.assertEqual(res["text"].count("甲"), n)
         self.assertEqual(len(res["text"]), n * 2 - 1)
-        self.assertFalse(reader._is_blocked(reader.DOM('<div id="js_content">甲' * n + "</div>" * n), "", ""))
-        self.assertFalse(reader._is_blocked(reader.DOM('<span id="js_content">甲' * n + "</span>" * n), "", ""))
+        for stress in (
+            '<div id="js_content">甲' * n + "</div>" * n,
+            '<span id="js_content">甲' * n + "</span>" * n,
+            '<div id="js_content">甲' + '<span id="js_panel_like_title">乙</span>' * n + "</div>",
+        ):
+            dom = reader.DOM(stress)
+            info = {}
+            self.assertFalse(reader._is_blocked(dom, "", "", scan_info=info))
+            self.assertFalse(reader._selected_anchors_blocked(dom, info))
+        ab3_doc = '<div id="js_content">甲' + '<span id="js_panel_like_title">乙</span>' * n + "</div>"
+        ab3_res = reader.extract_page(ab3_doc, allow_model=False)
+        self.assertEqual(ab3_res["content_status"], "text_complete")
+        self.assertEqual(ab3_res["text"].count("乙"), n * 2)
 
     def test_malformed_media_url_preserves_readable_text(self):
         html_doc = '<div id="js_content">正常正文<mp-common-videosnap data-url="https://["></mp-common-videosnap></div>'
@@ -314,6 +325,11 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<div id="js_panel_like_title">该文章为付费内容<span id="js_content">的解释说明</span></div>',
             '<div id="js_panel_like_title">系统出错<br><span id="js_content">正常正文</span></div>',
             '<div id="js_content"><h1 id="activity-name">正文标题</h1><p>系统出错</p></div>',
+            '<div id="js_content">该文章为付费内容<span id="js_panel_like_title">是什么意思？<br>今天讲解。</span></div>',
+            '<div id="js_panel_like_title">该文章为付费内容<span id="js_content">是什么意思？<br>今天讲解。</span></div>',
+            '<div id="js_content">该文章为付费内容<span id="js_panel_like_title">是什么意思？<br></span></div>',
+            '<script>content_noencode="<div id=js_content>该文章为付费内容<span id=js_panel_like_title>是什么意思？<br>今天讲解。</span></div>";</script>',
+            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错<br>三步帮你修复</div>',
             '<script>content_noencode="<div id=js_content><p>这篇文章解释了“该文章为付费内容”的含义。</p></div>";</script>',
             '<script>content_noencode="<span>提示：</span><span id=js_content>这篇文章解释了“该文章为付费内容”的含义。</span>";</script>',
         ]
@@ -371,6 +387,12 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<h1 id="activity-name">提示：<span id="js_panel_like_title">请登<span id="js_content">录后查看全文</span></span></h1>',
             '<script>content_noencode="<div id=js_panel_like_title>提示：<span id=js_content>该文章为付费内容</span></div>";</script>',
             '<script>content_noencode="<div id=js_content>提示：<span id=js_panel_like_title>该文章为付费内容</span></div>";</script>',
+            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错</div>',
+            '<p>相关推荐</p><div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错</div>',
+            '<div id="js_panel_like_title"><header><h2 class="rich_media_title">标题</h2></header>链接已过期</div>',
+            '<div id="js_content"><header><h1 id="activity-name">标题</h1></header>系统出错<br>请稍后再试</div>',
+            '<script>content_noencode="<div id=js_content><header><h1 id=activity-name>标题</h1></header>系统出错</div>";</script>',
+            '<script>content_noencode="<div id=js_content><header><h1 id=activity-name>标题</h1></header>系统出错<br>请稍后再试</div>";</script>',
             '<pre>提示：<span id="js_content">该文章为付费内容\n系统出错</span></pre>',
             '<script>content_noencode="<span>提示：</span><span id=js_content>该文章为付费内容</span>";</script>',
             '<script>content_noencode="<span id=js_content>该文章为付费内容</span><span>相关推荐</span>";</script>',
