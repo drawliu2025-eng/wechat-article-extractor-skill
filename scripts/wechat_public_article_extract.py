@@ -243,7 +243,6 @@ _ERROR_LEAD = r'(?:链接已过期|系统出错)'
 ERROR_PAGE_ONLY = re.compile(
     rf'^{_ERROR_LEAD}(?:{_NOTICE_SEP}(?:{_ERROR_LEAD}|{_FOLLOW_NOTICE}))*[\s，,。！!？?.]*$'
 )
-META_AREA_RE = re.compile(r'(?:^|_|-)(?:meta|author|profile|copyright|publish|time|account)(?:$|_|-)', re.I)
 LINE_SEPS = '\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029'
 INLINE_TAGS = {
     'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'del', 'dfn', 'em',
@@ -276,71 +275,31 @@ def _is_blocked(dom, title, msg_title, roots=None):
         if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
             return True
     body_buf = []
-    body_line_flags = (False, 0)  # (in_quote, body_root)
-    body_line_has_prose = False
     err_buf = []
     title_buf = []
-    non_quote_prose_roots = set()
-    quote_block_roots = []
     visible_count = 0
     first_visible = ''
     blocked = False
 
     def flush_body():
-        nonlocal body_line_flags, body_line_has_prose, visible_count, first_visible, blocked
+        nonlocal visible_count, first_visible, blocked
         if not body_buf:
             return
         text = ''.join(body_buf).strip()
         body_buf.clear()
-        l_quote, l_root = body_line_flags
-        had_prose = body_line_has_prose
-        body_line_flags = (False, 0)
-        body_line_has_prose = False
         if not text:
             return
         visible_count += 1
         if visible_count == 1:
             first_visible = text
-        if l_quote:
-            if BLOCK.match(text):
-                quote_block_roots.append(l_root)
-        else:
-            if BLOCK.match(text):
-                blocked = True
-                return
-            if had_prose:
-                non_quote_prose_roots.add(l_root)
+        if BLOCK.match(text):
+            blocked = True
 
-    # Stack entry: (cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root)
-    if roots is None:
-        stack = [(0, False, False, False, False, False, False, 0, False, False, False)]
-    else:
-        wanted = set(roots)
-        anc_flags = {}
-        astack = [(0, False, False, False)]
-        while astack:
-            cur, aq, ap, am = astack.pop()
-            if cur in wanted:
-                anc_flags[cur] = (aq, ap, am)
-            node = dom.nodes[cur]
-            tag = node['tag']
-            if tag in TITLE_EXCLUDE:
-                continue
-            attrs = node['attrs']
-            nid = attrs.get('id') or ''
-            cls = (attrs.get('class') or '').split()
-            cq = aq or tag == 'blockquote'
-            cp = ap or tag == 'pre'
-            cm = am or bool((nid and META_AREA_RE.search(nid)) or any(META_AREA_RE.search(c) for c in cls))
-            for ch in reversed(node['children']):
-                if isinstance(ch, int):
-                    astack.append((ch, cq, cp, cm))
-        stack = []
-        for rid in reversed(roots):
-            aq, ap, am = anc_flags.get(rid, (False, False, False))
-            stack.append((rid, False, False, False, False, aq, ap, 0, am, False, False))
+    wanted = set(roots) if roots is not None else ()
+    # Stack entry: (cur, closing, in_err, in_title, in_header, in_pre, is_err_root, is_title_root)
+    stack = [(rid, False, False, False, False, False, False, False) for rid in reversed(roots or (0,))]
     while stack and not blocked:
-        cur, closing, in_err, in_title, in_header, in_quote, in_pre, body_root, in_meta, is_err_root, is_title_root = stack.pop()
+        cur, closing, in_err, in_title, in_header, in_pre, is_err_root, is_title_root = stack.pop()
         if closing is None:
             collapsed = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ') if ('\n' in cur or '\r' in cur) else cur
             if in_err:
@@ -353,20 +312,12 @@ def _is_blocked(dom, title, msg_title, roots=None):
                         piece = part.rstrip(LINE_SEPS)
                         has_nl = len(piece) != len(part)
                         if piece:
-                            if not body_buf:
-                                body_line_flags = (in_quote, body_root)
-                            if not in_quote and not in_meta and piece.strip():
-                                body_line_has_prose = True
                             body_buf.append(piece)
                         if has_nl:
                             flush_body()
                             if blocked:
                                 break
                 elif collapsed:
-                    if not body_buf:
-                        body_line_flags = (in_quote, body_root)
-                    if not in_quote and not in_meta and collapsed.strip():
-                        body_line_has_prose = True
                     body_buf.append(collapsed)
             continue
         tag = dom.nodes[cur]['tag']
@@ -404,26 +355,12 @@ def _is_blocked(dom, title, msg_title, roots=None):
             c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes
         )
         is_title = tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes
-        is_meta = bool((node_id and META_AREA_RE.search(node_id)) or any(META_AREA_RE.search(c) for c in classes))
         child_err_root = is_err and not in_err
         child_title_root = is_title and not in_title
         child_err = in_err or is_err
         child_title = in_title or is_title
         child_header = in_header or tag == 'header'
-        child_quote = in_quote or tag == 'blockquote'
         child_pre = in_pre or tag == 'pre'
-        child_meta = in_meta or is_meta
-        child_root = body_root
-        if roots is None and not child_header:
-            if node_id in ('js_content', 'js_panel_like_title'):
-                child_root = cur
-            else:
-                root_tag = dom.nodes[body_root]['tag']
-                in_strong_root = (dom.nodes[body_root]['attrs'].get('id') or '') in ('js_content', 'js_panel_like_title')
-                if tag in ('article', 'main') and not in_strong_root and not (in_quote and child_root != 0):
-                    child_root = cur
-                elif not in_quote and tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
-                    child_root = cur
         if tag not in INLINE_TAGS:
             if in_err:
                 err_buf.append('\n')
@@ -437,14 +374,12 @@ def _is_blocked(dom, title, msg_title, roots=None):
             err_buf.clear()
         if child_title_root:
             title_buf.clear()
-        stack.append((cur, True, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, child_err_root, child_title_root))
+        stack.append((cur, True, child_err, child_title, child_header, child_pre, child_err_root, child_title_root))
         for child in reversed(dom.nodes[cur]['children']):
-            stack.append((child, False, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, False, False) if isinstance(child, int)
-                         else (child, None, child_err, child_title, child_header, child_quote, child_pre, child_root, child_meta, False, False))
+            stack.append((child, False, child_err, child_title, child_header, child_pre, False, False) if isinstance(child, int)
+                         else (child, None, child_err, child_title, child_header, child_pre, False, False))
     flush_body()
     if blocked:
-        return True
-    if any(q_root not in non_quote_prose_roots for q_root in quote_block_roots):
         return True
     return visible_count == 1 and bool(ERROR_PAGE_ONLY.match(first_visible))
 
@@ -617,7 +552,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
         return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
     field='dom' if selected else None
-    if selected and (any(d.nodes[i]['tag'] in INLINE_TAGS for i in selected) or any(n['tag'] == 'blockquote' for n in d.nodes)):
+    if selected and any(d.nodes[i]['tag'] in INLINE_TAGS for i in selected):
         if _is_blocked(d, '', '', roots=selected):
             r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
             return r, False
