@@ -303,15 +303,22 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
         for noencode_ok in (
             '<script>content_noencode="<div><p>付费提示写作</p><blockquote><div>该文章为付费内容</div></blockquote></div>";</script>',
             '<script>content_noencode="<div><p>付费提示写作</p><blockquote><article>该文章为付费内容</article></blockquote></div>";</script>',
+            '<script>content_noencode="<article><p>付费提示写作</p><blockquote><article>该文章为付费内容</article></blockquote></article>";</script>',
             '<script>content_noencode="<div><p>前文</p><blockquote><article>该文章为付费内容</article></blockquote><p>后文</p></div>";</script>',
         ):
             for um in (False, True):
                 rc, payload, _, models = _run_cli([(200, noencode_ok)], use_model=um)
                 self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
 
+        # W1: sibling bodies inside content_noencode must isolate roots identically to ordinary DOM.
         for noencode_blocked in (
             '<script>content_noencode="<div><blockquote><article>该文章为付费内容</article></blockquote></div>";</script>',
             '<script>content_noencode="<div><p>试读</p><article>该文章为付费内容</article></div>";</script>',
+            '<script>content_noencode="<article><blockquote>该文章为付费内容</blockquote></article><article>相关推荐</article>";</script>',
+            '<script>content_noencode="<article><blockquote>该文章为付费内容</blockquote></article><article>系统出错</article>";</script>',
+            '<script>content_noencode="<div><blockquote>该文章为付费内容</blockquote></div><div>相关推荐</div>";</script>',
+            '<script>content_noencode="<section><blockquote>该文章为付费内容</blockquote></section><section>相关推荐</section>";</script>',
+            '<script>content_noencode="<div>相关推荐</div><div><blockquote>该文章为付费内容</blockquote></div>";</script>',
         ):
             for um in (False, True):
                 rc, payload, _, models = _run_cli([(200, noencode_blocked)], use_model=um)
