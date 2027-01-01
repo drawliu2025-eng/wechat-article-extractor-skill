@@ -215,42 +215,22 @@ class DOM(HTMLParser):
 
 MEDIA_TAGS = ('video', 'audio', 'mpvoice', 'mpvideo', 'mp-video', 'mp-common-mpaudio', 'mp-common-videosnap')
 
-_LEAD_NOTICE = (
-    r'(?:'
-    r'当前环境异常'
-    r'|完成验证后(?:即可继续访问)?'
-    r'|请在微信客户端打开(?:链接)?'
-    r'|访问过于频繁'
-    r'|该内容已被(?:发布者)?删除'
-    r'|该文章为付费内容'
-    r'|此?内容因违规无法查看'
-    r'|请登录后查看(?:全文)?'
-    r')'
-)
-_FOLLOW_NOTICE = (
-    rf'(?:{_LEAD_NOTICE}|请稍后再试|付费后可(?:阅读|查看)全文|试读后可购买|请付费后查看|即可继续访问)'
-)
-_NOTICE_SEP = r'[\s，,。！!？?、；;：:·\-—.]+'
 BLOCK = re.compile(
-    rf'^{_LEAD_NOTICE}(?:{_NOTICE_SEP}{_FOLLOW_NOTICE})*[\s，,。！!？?.]*$'
+    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
+    r'该内容已被(?:发布者)?删除|该文章为付费内容|内容因违规无法查看|请登录后查看'
 )
 ERROR_CONTAINER_BLOCK = re.compile(
-    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|'
-    r'该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
+    r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
+    r'该内容已被(?:发布者)?删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
     r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
 )
-_ERROR_LEAD = r'(?:链接已过期|系统出错)'
-ERROR_PAGE_ONLY = re.compile(
-    rf'^{_ERROR_LEAD}(?:{_NOTICE_SEP}(?:{_ERROR_LEAD}|{_FOLLOW_NOTICE}))*[\s，,。！!？?.]*$'
-)
-LINE_SEPS = '\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029'
 INLINE_TAGS = {
     'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'del', 'dfn', 'em',
     'font', 'i', 'ins', 'kbd', 'label', 'mark', 'q', 'rb', 'rp', 'rt', 'rtc',
     'ruby', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'time', 'u',
     'var', 'wbr',
 }
-TITLE_EXCLUDE = DOM.EXCLUDE - {'header'}
+BLOCK_EXCLUDE = {'script', 'style', 'template', 'noscript'}
 
 def _script_text(dom):
     chunks = []
@@ -269,186 +249,37 @@ def _script_text(dom):
                 stack.append(child)
     return '\n'.join(chunks)
 
-_SEP_CHARS = ' \t\r\n\v\f，,。！!？?、；;：:·-—.'
-
-def _is_blocked(dom, title, msg_title, roots=None, pre_nodes=None, scan_info=None):
+def _is_blocked(dom, title, msg_title):
     for t in (title, msg_title):
         t = ' '.join((t or '').split())
-        if t and (BLOCK.match(t) or ERROR_PAGE_ONLY.match(t)):
+        if t and BLOCK.search(t):
             return True
-    body_buf = []
-    body_lines = []
-    body_err_ok = True
+    vis_buf = []
     err_buf = []
-    title_buf = []
     blocked = False
-
-    def flush_body():
-        nonlocal body_err_ok, blocked
-        if not body_buf:
-            return
-        text = ''.join(body_buf).strip()
-        body_buf.clear()
-        if not text:
-            return
-        if BLOCK.match(text):
-            blocked = True
-            return
-        if not body_err_ok:
-            return
-        if not body_lines:
-            if not text.startswith(('链接已过期', '系统出错')) or not ERROR_PAGE_ONLY.fullmatch(text.rstrip(_SEP_CHARS)):
-                body_err_ok = False
-                return
-            body_lines.append(text)
-            return
-        if not ERROR_PAGE_ONLY.fullmatch('系统出错\n' + text.rstrip(_SEP_CHARS)):
-            body_lines.clear()
-            body_err_ok = False
-            return
-        body_lines.append(text)
-
-    if roots is not None:
-        if pre_nodes is None:
-            wanted = set(roots)
-            pre_nodes = {}
-            pstack = [(0, False)]
-            while pstack:
-                cur, ap = pstack.pop()
-                if cur in wanted:
-                    pre_nodes[cur] = ap
-                node = dom.nodes[cur]
-                tag = node['tag']
-                if tag in DOM.EXCLUDE:
-                    continue
-                cp = ap or tag == 'pre'
-                for ch in reversed(node['children']):
-                    if isinstance(ch, int):
-                        pstack.append((ch, cp))
-        # Mode B (selected roots): match DOM.text extraction semantics strictly (skip DOM.EXCLUDE, whole-title for readable headings).
-        stack = [(rid, False, bool(pre_nodes.get(rid)), True, False, False) for rid in reversed(roots)]
-        while stack and not blocked:
-            cur, closing, in_pre, is_root, in_title, is_title_root = stack.pop()
-            if closing is None:
-                collapsed = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ') if ('\n' in cur or '\r' in cur) else cur
-                if in_title:
-                    title_buf.append(collapsed)
-                elif in_pre:
-                    for part in cur.splitlines(keepends=True):
-                        piece = part.rstrip(LINE_SEPS)
-                        if piece:
-                            body_buf.append(piece)
-                        if len(piece) != len(part):
-                            flush_body()
-                            if blocked:
-                                break
-                elif collapsed:
-                    body_buf.append(collapsed)
-                continue
-            tag = dom.nodes[cur]['tag']
-            if closing:
-                if is_title_root:
-                    full_title = ' '.join(''.join(title_buf).split())
-                    title_buf.clear()
-                    if full_title and (BLOCK.match(full_title) or ERROR_PAGE_ONLY.match(full_title)):
-                        blocked = True
-                    elif full_title:
-                        body_err_ok = False
-                        body_lines.clear()
-                elif in_title:
-                    if tag not in INLINE_TAGS:
-                        title_buf.append(' ')
-                elif is_root or tag not in INLINE_TAGS:
-                    flush_body()
-                continue
-            if tag in DOM.EXCLUDE:
-                continue
-            attrs = dom.nodes[cur]['attrs']
-            node_id = attrs.get('id') or ''
-            cls_raw = attrs.get('class') or ''
-            classes = cls_raw.split() if cls_raw else ()
-            is_title = not is_root and (tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes)
-            child_title_root = is_title and not in_title
-            child_title = in_title or is_title
-            if child_title_root:
-                flush_body()
-                if blocked:
-                    return True
-                title_buf.clear()
-            elif in_title:
-                if tag not in INLINE_TAGS:
-                    title_buf.append(' ')
-            elif tag not in INLINE_TAGS:
-                flush_body()
-                if blocked:
-                    return True
-            child_pre = in_pre or tag == 'pre'
-            stack.append((cur, True, child_pre, is_root, child_title, child_title_root))
-            for child in reversed(dom.nodes[cur]['children']):
-                stack.append((child, False, child_pre, False, child_title, False) if isinstance(child, int) else (child, None, child_pre, False, child_title, False))
-        flush_body()
-        if blocked:
-            return True
-        return bool(body_err_ok and body_lines and ERROR_PAGE_ONLY.fullmatch('\n'.join(body_lines)))
-
-    outer_anchors = []
-    leaf_nested = []
-    anchor_stack = []
-    anchor_pre = {}
-    needs_recheck = False
-    # Mode A (full DOM): single O(N) pass for error containers, whole titles, body notices, and outermost + leaf-nested anchors.
-    # Entry: (cur, closing, in_err, in_title, in_header, in_pre, is_anchor, is_err_root, is_title_root)
-    stack = [(0, False, False, False, False, False, False, False, False)]
+    # Single O(N) pass: fail-closed BLOCK check across full visible inline-joined text
+    # (skipping script/style/template/noscript), explicit error containers (.weui-msg*,
+    # .global_error_msg, #js_global_error_msg), and og:title/twitter:title metadata.
+    stack = [(0, False, False, False)]
     while stack and not blocked:
-        cur, closing, in_err, in_title, in_header, in_pre, is_anchor, is_err_root, is_title_root = stack.pop()
+        cur, closing, in_err, is_err_root = stack.pop()
         if closing is None:
-            collapsed = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ') if ('\n' in cur or '\r' in cur) else cur
+            vis_buf.append(cur)
             if in_err:
-                err_buf.append(cur if in_pre else collapsed)
-            if in_title:
-                title_buf.append(collapsed)
-            if not in_header and not in_title:
-                if not anchor_stack and collapsed.strip():
-                    needs_recheck = True
-                if in_pre:
-                    for part in cur.splitlines(keepends=True):
-                        piece = part.rstrip(LINE_SEPS)
-                        if piece:
-                            body_buf.append(piece)
-                        if len(piece) != len(part):
-                            flush_body()
-                            if blocked:
-                                break
-                elif collapsed:
-                    body_buf.append(collapsed)
+                err_buf.append(cur)
             continue
         tag = dom.nodes[cur]['tag']
         if closing:
             if tag not in INLINE_TAGS:
+                vis_buf.append('\n')
                 if in_err:
                     err_buf.append('\n')
-                if in_title:
-                    title_buf.append(' ')
-                if not in_header and not in_title:
-                    flush_body()
             if is_err_root:
                 if ERROR_CONTAINER_BLOCK.search(''.join(err_buf)):
                     blocked = True
                 err_buf.clear()
-            if is_title_root:
-                full_title = ' '.join(''.join(title_buf).split())
-                title_buf.clear()
-                if full_title and (BLOCK.match(full_title) or ERROR_PAGE_ONLY.match(full_title)):
-                    blocked = True
-                elif full_title and not in_header and anchor_stack:
-                    body_err_ok = False
-                    body_lines.clear()
-            if is_anchor:
-                aid, has_child_anchor = anchor_stack.pop()
-                if anchor_stack and not has_child_anchor:
-                    leaf_nested.append(aid)
             continue
-        if tag in TITLE_EXCLUDE:
+        if tag in BLOCK_EXCLUDE:
             continue
         attrs = dom.nodes[cur]['attrs']
         node_id = attrs.get('id') or ''
@@ -456,71 +287,26 @@ def _is_blocked(dom, title, msg_title, roots=None, pre_nodes=None, scan_info=Non
         classes = cls_raw.split() if cls_raw else ()
         if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
             val = ' '.join((attrs.get('content') or '').split())
-            if val and (BLOCK.match(val) or ERROR_PAGE_ONLY.match(val)):
+            if val and BLOCK.search(val):
                 return True
         is_err = node_id == 'js_global_error_msg' or any(
             c == 'global_error_msg' or c.startswith('weui-msg') for c in classes
         )
-        is_title = tag == 'title' or node_id == 'activity-name' or 'rich_media_title' in classes
-        child_header = in_header or tag == 'header'
         child_err_root = is_err and not in_err
-        child_title_root = is_title and not in_title
         child_err = in_err or is_err
-        child_title = in_title or is_title
-        child_pre = in_pre or tag == 'pre'
-        child_anchor = not child_header and node_id in ('js_content', 'js_panel_like_title')
-        if child_anchor:
-            anchor_pre[cur] = in_pre
-            if child_title or in_pre or tag in INLINE_TAGS:
-                needs_recheck = True
-            if not anchor_stack:
-                outer_anchors.append(cur)
-            else:
-                anchor_stack[-1][1] = True
-                needs_recheck = True
-            anchor_stack.append([cur, False])
         if tag not in INLINE_TAGS:
+            vis_buf.append('\n')
             if in_err:
                 err_buf.append('\n')
-            if in_title:
-                title_buf.append(' ')
-            if not in_header and not in_title:
-                flush_body()
-                if blocked:
-                    return True
         if child_err_root:
             err_buf.clear()
-        if child_title_root:
-            title_buf.clear()
-        stack.append((cur, True, child_err, child_title, child_header, child_pre, child_anchor, child_err_root, child_title_root))
+        stack.append((cur, True, child_err, child_err_root))
         for child in reversed(dom.nodes[cur]['children']):
-            stack.append((child, False, child_err, child_title, child_header, child_pre, False, False, False) if isinstance(child, int)
-                         else (child, None, child_err, child_title, child_header, child_pre, False, False, False))
-    flush_body()
+            stack.append((child, False, child_err, False) if isinstance(child, int)
+                         else (child, None, child_err, False))
     if blocked:
         return True
-    if body_err_ok and body_lines and ERROR_PAGE_ONLY.fullmatch('\n'.join(body_lines)):
-        return True
-    if scan_info is not None:
-        scan_info['outer_anchors'] = outer_anchors
-        scan_info['leaf_nested'] = leaf_nested
-        scan_info['anchor_pre'] = anchor_pre
-        scan_info['needs_recheck'] = needs_recheck
-    return False
-
-def _selected_anchors_blocked(dom, scan_info):
-    outer = scan_info.get('outer_anchors')
-    if not outer:
-        return False
-    leaf_nested = scan_info.get('leaf_nested') or []
-    if not scan_info.get('needs_recheck') and len(outer) == 1 and not leaf_nested:
-        return False
-    anchor_pre = scan_info.get('anchor_pre')
-    if _is_blocked(dom, '', '', roots=outer, pre_nodes=anchor_pre):
-        return True
-    if leaf_nested and _is_blocked(dom, '', '', roots=leaf_nested, pre_nodes=anchor_pre):
-        return True
-    return False
+    return bool(BLOCK.search(''.join(vis_buf)))
 
 def model_runner(prompt, timeout=55, images=None):
     # Existing native provider first; existing authenticated Codex as bounded fallback.
@@ -686,8 +472,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
     for key,var in [('account','nickname'),('publish_time_raw','ct')]:
         match=re.search(r'\b'+var+r'\s*=\s*([\'"])(.*?)\1',source,re.S)
         r[key]=html.unescape(match.group(2)) if match else None
-    scan_info={}
-    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_title, scan_info=scan_info) or _selected_anchors_blocked(d, scan_info):
+    if status is None or not 200 <= status < 300 or _is_blocked(d, title, msg_title):
         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
         return r, False
     selected=[i for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['attrs'].get('id') in ('js_content','js_panel_like_title')]
@@ -699,8 +484,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             fragment=_decode_js_string(match.group(1), match.group(2))
             if fragment is not None:
                 d=DOM(html.unescape(fragment))
-                frag_info={}
-                if _is_blocked(d, '', '', scan_info=frag_info) or _selected_anchors_blocked(d, frag_info):
+                if _is_blocked(d, '', ''):
                     r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                     return r, False
                 selected=[0]; field='content_noencode'
@@ -784,8 +568,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
                 ids=validated['node_ids']
                 if unknown and ids:
                     extracted=run_generated_tool(validated,d,candidates,source)
-                    extracted_lines=[ln.strip() for ln in extracted.splitlines() if ln.strip()]
-                    if _is_blocked(d, '', '', roots=ids) or (extracted_lines and all(BLOCK.match(ln) or ERROR_PAGE_ONLY.match(ln) for ln in extracted_lines)):
+                    if BLOCK.search(extracted):
                         audit.update(status='blocked',selected_nodes=ids,tool_plan=plan,elapsed_seconds=round(time.monotonic()-started,2))
                         r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                         return r, False
