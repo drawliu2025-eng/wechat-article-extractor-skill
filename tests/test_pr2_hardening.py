@@ -232,10 +232,13 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 rc, payload, _, models = _run_cli([(200, f"<div id=js_content>试读<p>{notice}</p></div>")], use_model=True)
                 self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
-        # S1 multi-phrase notices in headings, sole body, and <article> candidates.
+        # S1 + T1 multi-phrase notices (including ASCII '.') in headings, sole body, and <article> candidates.
         for html_doc in (
             "<h1>当前环境异常。完成验证后即可继续访问</h1><div id=js_content>试读</div>",
+            "<h1>当前环境异常.完成验证后即可继续访问</h1><div id=js_content>试读</div>",
             "<div id=js_content>当前环境异常。完成验证后即可继续访问。</div>",
+            '<div id="js_content">当前环境异常.完成验证后即可继续访问。</div>',
+            '<div id="js_content">当前环境异常. 完成验证后即可继续访问。</div>',
             "<article>该文章为付费内容。请登录后查看全文。</article>",
         ):
             with self.subTest(html=html_doc):
@@ -275,6 +278,7 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<header><h1 id="activity-name">系统出错？<br>三步帮你修复</h1></header><div id="js_content">排查流程</div>',
             '<h1 id="activity-name">系统出错？<br>三步帮你修复</h1><div id="js_content">排查流程</div>',
             '<div id="js_content"><p>请登录后查看全文。这句话经常出现在网页里。</p></div>',
+            '<div id="js_content"><span class="rich_media_meta_text">作者</span>这句是提示语，下文解释其含义。<blockquote>该文章为付费内容</blockquote></div>',
         ]
         for html_doc in samples:
             with self.subTest(html=html_doc):
@@ -283,15 +287,27 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(payload["content_status"], "text_complete")
                 self.assertEqual(models, 0)
 
-        # R1 + S2: blockquote-only paywall body must still block even when title, author/meta inside body, or sibling <article> exists.
+        # T3 fallback prose inside same <div> passes when model selects it.
+        rc, payload, _, models = _run_cli(
+            [(200, "<div><p>付费提示写作</p><blockquote>该文章为付费内容</blockquote></div>")],
+            use_model=True,
+        )
+        self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 1))
+
+        # R1 + S2 + T2 + T3: blockquote-only paywall body must still block across leading whitespace, meta spans, sibling fallback divs/sections.
         quote_only_samples = [
             "<blockquote>该文章为付费内容</blockquote>",
             '<h1 id="activity-name">题</h1><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
             '<div class="rich_media_meta_list">作者</div><div id="js_content"><blockquote>该文章为付费内容</blockquote></div>',
             '<div id="js_content"><div class="rich_media_meta_list">作者</div><blockquote>该文章为付费内容</blockquote></div>',
+            '<div id="js_content"> <span class="rich_media_meta_text">作者</span><blockquote>该文章为付费内容</blockquote></div>',
+            '<div id="js_content">\n  <span class="rich_media_meta_text">作者</span>\n  <blockquote>该文章为付费内容</blockquote></div>',
             '<div id="js_content"><h1 id="activity-name">正常标题</h1><blockquote>该文章为付费内容</blockquote></div>',
             '<h1 id="activity-name">题</h1><div class="author">作者</div><article><blockquote>该文章为付费内容</blockquote></article>',
             '<article><blockquote>该文章为付费内容</blockquote></article><article>相关推荐</article>',
+            '<div><blockquote>该文章为付费内容</blockquote></div><div>相关推荐</div>',
+            '<section><blockquote>该文章为付费内容</blockquote></section><section>相关推荐</section>',
+            '<div>相关推荐</div><div><blockquote>该文章为付费内容</blockquote></div>',
         ]
         for html_doc in quote_only_samples:
             with self.subTest(quote_only=html_doc):
