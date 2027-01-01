@@ -170,6 +170,9 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<h1 id="activity-name">该文章为<span class="weui-msg__title">付费内容</span></h1><div id="js_content">试读</div>',
             '<div class="weui-msg__title">链接<b>已过期</b></div><div id="js_content">试读</div>',
             '<div class="weui-msg__title">链接<bdi>已过期</bdi></div><div id="js_content">试读</div>',
+            '<div class="weui-msg_warn">链接<span>已过期</span></div><div id="js_content">相关推荐</div>',
+            '<div class="weui-msg--error">链接<span>已过期</span></div><div id="js_content">相关推荐</div>',
+            '<div class="weui-msg-error">链接<span>已过期</span></div><div id="js_content">相关推荐</div>',
             '<div id="js_global_error_msg">系统出错，请稍后再试</div>',
             '<div class="weui-msg__desc">该内容已被发布者删除</div>',
         ]
@@ -257,13 +260,25 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
     def test_pre_bold_preview_with_standalone_paywall_notice_blocks_all_newlines(self):
-        for sep in ("\n", "\r", "\r\n", "\u2028", "\u2029", "&#8232;", "\v", "\f", "\x85"):
+        for sep in ("\n", "\r", "\r\n", "\u2028", "\u2029", "&#8232;", "\v", "\f", "\x85", "\x1c", "\x1d", "\x1e"):
             with self.subTest(sep=repr(sep)):
                 html_doc = f'<div id="js_content"><pre><b>试读片段</b>{sep}该文章为付费内容</pre></div>'
                 rc, payload, _, models = _run_cli([(200, html_doc)], use_model=True)
-                self.assertEqual(rc, 1)
-                self.assertEqual(payload["content_status"], "blocked")
-                self.assertEqual(models, 0)
+                self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
+                # Y1: inline #js_content inside <pre> must inherit ancestor in_pre for all Unicode line separators.
+                pre_first = f"<pre>提示：<span id=js_content>该文章为付费内容{sep}相关推荐</span></pre>"
+                pre_last = f"<pre>提示：<span id=js_content>相关推荐{sep}该文章为付费内容</span></pre>"
+                for pre_doc in (pre_first, pre_last):
+                    for um in (False, True):
+                        rc2, p2, _, m2 = _run_cli([(200, pre_doc)], use_model=um)
+                        self.assertEqual((rc2, p2["content_status"], m2), (1, "blocked", 0))
+
+        # Y1 negative control: inline prose inside <pre><span id=js_content> passes cleanly.
+        rc, payload, _, models = _run_cli(
+            [(200, "<pre>提示：<span id=js_content>解释“该文章为付费内容”的含义\n第二行正常说明</span></pre>")],
+            use_model=True,
+        )
+        self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
 
     def test_ordinary_prose_quoting_paywall_or_expired_not_misblocked(self):
         samples = [
@@ -277,7 +292,9 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<header><h1 id="activity-name">系统出错？<br>三步帮你修复</h1></header><div id="js_content">排查流程</div>',
             '<h1 id="activity-name">系统出错？<br>三步帮你修复</h1><div id="js_content">排查流程</div>',
             '<div id="js_content"><p>请登录后查看全文。这句话经常出现在网页里。</p></div>',
+            '<div id="js_content">系统出错？三步帮你修复</div>',
             '<script>content_noencode="<div id=js_content><p>这篇文章解释了“该文章为付费内容”的含义。</p></div>";</script>',
+            '<script>content_noencode="<span>提示：</span><span id=js_content>这篇文章解释了“该文章为付费内容”的含义。</span>";</script>',
         ]
         for html_doc in samples:
             with self.subTest(html=html_doc):
@@ -301,6 +318,13 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<p>相关推荐</p><blockquote>\n  <span id="js_panel_like_title">该文章为付费内容</span></blockquote>',
             '<blockquote>例子：<span id="js_content">该文章为付费内容</span></blockquote>',
             '<p>例子：<span id="js_content">该文章为付费内容</span></p>',
+            '<span>提示：</span><span id="js_content">该文章为付费内容</span>',
+            '<blockquote>相关推荐</blockquote><div id="js_content">系统出错</div>',
+            '<div id="js_content">链接已过期</div><blockquote>相关推荐</blockquote>',
+            '<p>相关推荐</p><div id="js_content">系统出错</div>',
+            '<pre>提示：<span id="js_content">该文章为付费内容\n系统出错</span></pre>',
+            '<script>content_noencode="<span>提示：</span><span id=js_content>该文章为付费内容</span>";</script>',
+            '<script>content_noencode="<span id=js_content>该文章为付费内容</span><span>相关推荐</span>";</script>',
             '<p>相关推荐</p><blockquote><div id="js_panel_like_title">该文章为付费内容</div></blockquote>',
             '<blockquote><div id="js_content">该文章为付费内容</div></blockquote>',
             '<div><p>相关推荐</p><blockquote><div id="js_content">该文章为付费内容</div></blockquote></div>',
