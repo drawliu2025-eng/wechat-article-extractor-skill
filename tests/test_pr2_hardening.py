@@ -66,6 +66,37 @@ class TestF3IterativeDomAndMediaTags(unittest.TestCase):
         self.assertIsNone(dom.excluded(-1))
         self.assertIsNone(dom.excluded(len(dom.nodes)))
 
+        short = reader.DOM("<p>X</p>")
+        self.assertEqual(short.text(-2), "X")
+        self.assertEqual(short.text(-1), "X")
+        with self.assertRaises(IndexError):
+            short.text(-3)
+        with self.assertRaises(IndexError):
+            short.text(2)
+
+    def test_deep_nonempty_dom_cache_does_not_grow_quadratically(self):
+        for depth in (1000, 2000, 4000):
+            dom = reader.DOM("<div>甲" * depth + "</div>" * depth)
+            text = dom.text(0)
+            self.assertEqual(text.count("甲"), depth)
+            unique_bytes = sum(sys.getsizeof(v) for v in {id(v): v for v in dom._text_cache.values()}.values())
+            self.assertEqual(unique_bytes, 0)
+
+        empty_dom = reader.DOM("<div>" * 2000 + "</div>" * 2000)
+        self.assertEqual(empty_dom.text(0), "")
+        self.assertEqual(len(empty_dom._text_cache), 2001)
+        unique_empty_bytes = sum(sys.getsizeof(v) for v in {id(v): v for v in empty_dom._text_cache.values()}.values())
+        self.assertLessEqual(unique_empty_bytes, 64)
+
+    def test_malformed_media_url_preserves_readable_text(self):
+        html_doc = '<div id="js_content">正常正文<mp-common-videosnap data-url="https://["></mp-common-videosnap></div>'
+        rc, payload, fetches, models = _run_cli([(200, html_doc)], use_model=True)
+        self.assertEqual((rc, fetches, models), (3, 1, 1))
+        self.assertEqual(payload["content_status"], "media_pending")
+        self.assertEqual(payload["text"], "正常正文")
+        self.assertEqual(payload["media"][0]["kind"], "mp-common-videosnap")
+        self.assertEqual(payload["media"][0]["url"], "https://[")
+
     def test_template_hidden_js_content_ignored_in_cli(self):
         html_doc = '<template><div id="js_content">旧稿</div></template><div id="js_content">新稿</div>'
         rc, payload, fetches, models = _run_cli([(200, html_doc)])
@@ -103,7 +134,9 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
     def test_explicit_error_containers_block_with_zero_model_calls(self):
         samples = [
             '<div class="global_error_msg warn">链接已过期</div>',
+            '<title>微信公众平台</title><div class="global_error_msg">链接<span>已过期</span></div><div id="js_content"></div>',
             '<div class="weui-msg"><h2 class="weui-msg__title">链接已过期</h2></div>',
+            '<div class="weui-msg__title">链接<b>已过期</b></div><div id="js_content">试读</div>',
             '<div id="js_global_error_msg">系统出错，请稍后再试</div>',
             '<div class="weui-msg__desc">该内容已被发布者删除</div>',
         ]
@@ -117,7 +150,8 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
 
     def test_empty_or_template_error_container_does_not_misblock(self):
         html_doc = (
-            '<template><div class="global_error_msg warn">链接已过期</div></template>'
+            '<template><div class="global_error_msg warn">链接已过期</div>'
+            '<header><h1 id="activity-name">该文章为付费内容</h1></header></template>'
             '<div class="global_error_msg"></div>'
             '<div id="js_content">正常正文内容</div>'
         )
@@ -132,7 +166,8 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             "<script>var msg_title='该文章为付费内容';</script><div id='js_content'>试读片段</div>",
             "<title>正常站点名</title><script>var msg_title='该文章为付费内容';</script><div id='js_content'>试读片段</div>",
             '<h1 id="activity-name">该文章为付费内容</h1><div id="js_content">试读片段</div>',
-            '<h2 class="rich_media_title">该文章为付费内容</h2><div id="js_content">试读片段</div>',
+            '<header><h1 id="activity-name">该文章为付费内容</h1></header><div id="js_content">试读片段</div>',
+            '<header><h2 class="rich_media_title">该文章为付费内容</h2></header><div id="js_content">试读片段</div>',
         ]
         for html_doc in samples:
             with self.subTest(html=html_doc):
@@ -140,6 +175,23 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertEqual(payload["content_status"], "blocked")
                 self.assertEqual(models, 0)
+
+    def test_suffixed_login_and_verification_notices_with_punctuation_block(self):
+        for notice in ("请登录后查看全文。", "完成验证后即可继续访问。", "请在微信客户端打开链接。", "请登录后查看全文"):
+            with self.subTest(notice=notice):
+                rc, payload, _, models = _run_cli([(200, f"<div id=js_content>试读<p>{notice}</p></div>")], use_model=True)
+                self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
+
+        rc, payload, _, models = _run_cli([(200, "<div id=js_content><p>请登录后查看全文是常见提示。</p></div>")], use_model=True)
+        self.assertEqual((rc, payload["content_status"], models), (0, "text_complete", 0))
+
+    def test_mid_long_article_and_content_noencode_paywall_notices_block(self):
+        long_pre = f'<div id="js_content"><pre><b>{"甲" * 20001}</b>\n该文章为付费内容\n{"乙" * 5001}</pre></div>'
+        noencode_pre = r'<script>content_noencode="<pre><b>试读\x26示例</b>\n该文章为付费内容</pre>";</script>'
+        for html_doc in (long_pre, noencode_pre):
+            with self.subTest(prefix=html_doc[:40]):
+                rc, payload, _, models = _run_cli([(200, html_doc)], use_model=True)
+                self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
     def test_pre_bold_preview_with_standalone_paywall_notice_blocks_all_newlines(self):
         for sep in ("\n", "\r", "\r\n"):
@@ -157,6 +209,8 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
             '<div id="js_content"><p>作者在文中解释了\n<strong>该文章为付费内容</strong>\n这一提示。</p></div>',
             '<div id="js_content">解释“链接已过期”的成因。</div>',
             '<div id="js_content"><h2>链接已过期</h2><p>原因分析如下。</p></div>',
+            '<title>元数据教程</title><div id="js_content">示例 <code>msg_title="该文章为付费内容"</code> 的含义</div>',
+            '<div id="js_content"><p>付费提示写作</p><blockquote>该文章为付费内容</blockquote><p>请看分析</p></div>',
         ]
         for html_doc in samples:
             with self.subTest(html=html_doc):
@@ -164,6 +218,10 @@ class TestF1ScopedErrorAndPaywallDetection(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertEqual(payload["content_status"], "text_complete")
                 self.assertEqual(models, 0)
+
+        # Standalone blockquote notice with no surrounding body prose still blocks.
+        rc, payload, _, models = _run_cli([(200, "<blockquote>该文章为付费内容</blockquote>")], use_model=True)
+        self.assertEqual((rc, payload["content_status"], models), (1, "blocked", 0))
 
 
 class TestF4ToolPlanRetryAndEscapeGuard(unittest.TestCase):
@@ -211,6 +269,28 @@ class TestF4ToolPlanRetryAndEscapeGuard(unittest.TestCase):
         )
         self.assertEqual(text, "X & Y\nA & B")
 
+        # Body text and attributes must undergo the exact same decode count.
+        same_dom = reader.DOM('<article title="&amp;amp;lt;">&amp;amp;lt;</article>')
+        same_cands = [{"id": 1, "tag": "article", "text": "&amp;lt;"}]
+        self.assertEqual(
+            reader.run_generated_tool(
+                {"node_ids": [1], "mode": "text_with_attributes", "attributes": ["title"], "decode": "html_entities"},
+                same_dom,
+                same_cands,
+                "",
+            ),
+            "&lt;\n&lt;",
+        )
+        self.assertEqual(
+            reader.run_generated_tool(
+                {"node_ids": [1], "mode": "text_with_attributes", "attributes": ["title"]},
+                same_dom,
+                same_cands,
+                "",
+            ),
+            "&amp;lt;\n&amp;lt;",
+        )
+
         # Entity-only whitespace must fail after html.unescape().strip().
         blank_dom = reader.DOM("<article>&amp;nbsp;</article>")
         blank_candidates = [{"id": 1, "tag": "article", "text": "&nbsp;"}]
@@ -256,6 +336,33 @@ class TestF4ToolPlanRetryAndEscapeGuard(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["field"], "content_noencode")
         self.assertEqual(result["text"], "A&B & C")
+
+        # Mixed hex + UTF-16 surrogate pairs must merge cleanly and encode to UTF-8 bytes.
+        for quote in ('"', "'"):
+            for esc in (r"\x26", r"\u0026"):
+                doc = f"<script>content_noencode={quote}<p>A{esc}B\\uD83D\\uDE00</p>{quote};</script>"
+                with self.subTest(quote=quote, esc=esc):
+                    res = reader.extract_page(doc, allow_model=False)
+                    self.assertEqual(res["content_status"], "text_complete")
+                    self.assertEqual(res["text"].encode("utf-8"), b"A&B\xf0\x9f\x98\x80")
+
+        # Escaped backslash before x26 stays literal; unescaped \x26 decodes.
+        bs_doc = r'<script>content_noencode="<p>path\\x26 and \x26</p>";</script>'
+        bs_res = reader.extract_page(bs_doc, allow_model=False)
+        self.assertEqual(bs_res["text"], r"path\x26 and &")
+
+        # Lone surrogate must be rejected and real UTF-8 CLI stdout must never crash.
+        lone_doc = r'<script>content_noencode="<p>bad\uD83D</p>";</script>'
+        raw_bytes = io.BytesIO()
+        utf8_stdout = io.TextIOWrapper(raw_bytes, encoding="utf-8")
+        with patch.object(reader, "fetch", return_value=(200, lone_doc)), \
+                patch.object(sys, "argv", ["reader", URL, "--include-text", "--no-model", "--no-media"]), \
+                contextlib.redirect_stdout(utf8_stdout):
+            rc = reader.main()
+        utf8_stdout.flush()
+        payload = json.loads(raw_bytes.getvalue().decode("utf-8"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(payload["content_status"], "unknown_structure")
 
 
 class TestF5MediaUrlAndVisualValidation(unittest.TestCase):
@@ -363,6 +470,7 @@ class TestF5MediaUrlAndVisualValidation(unittest.TestCase):
         bad_cases = [
             {"summary": "摘要", "observations": [{"time_seconds": True, "text": "画面"}]},
             {"summary": "摘要", "observations": [{"time_seconds": False, "text": "画面"}]},
+            {"summary": "摘要", "observations": [{"time_seconds": -0.5, "text": "画面"}]},
             {"summary": "摘要", "observations": ["not-a-dict"]},
             {"summary": "摘要", "observations": [{"time_seconds": 0.0, "text": "   "}]},
             ["not-a-dict-vision"],
@@ -373,6 +481,37 @@ class TestF5MediaUrlAndVisualValidation(unittest.TestCase):
                 self.assertEqual(out["media"][0]["processing"]["status"], "failed")
                 self.assertEqual(out["media"][0]["processing"]["error"], "ValueError")
                 self.assertEqual(out["media_processing"]["status"], "failed")
+
+        # Non-finite JSON timestamps (NaN / Inf) must also be rejected.
+        for bad_num in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(bad_num=bad_num):
+                with tempfile.TemporaryDirectory() as td:
+                    cached = Path(td) / "cached.mp4"
+                    cached.write_bytes(b"fake-mp4")
+                    fake_python = Path(td) / "python"
+                    fake_python.write_text("")
+
+                    def fake_subproc_nf(cmd, **kwargs):
+                        out_path = Path(cmd[cmd.index("--output") + 1])
+                        sheet_path = out_path.with_suffix(".jpg")
+                        sheet_path.write_bytes(b"fake-jpg")
+                        out_path.write_text(json.dumps({
+                            "duration_seconds": 10.0,
+                            "elapsed_seconds": 0.1,
+                            "audio": {"status": "no_speech_detected"},
+                            "visual": {"status": "frames_extracted", "frame_count": 1, "timestamps": [0.0], "sheet": str(sheet_path)},
+                        }))
+                        proc = MagicMock()
+                        proc.returncode = 3
+                        return proc
+
+                    res = {"media": [{"kind": "video", "id": "wxv_1", "state": "not_understood"}]}
+                    src = "video_id: 'wxv_1' filesize: '100' url: 'https://mpvideo.qpic.cn/a.mp4'"
+                    raw_vision = f'{{"summary":"摘要","observations":[{{"time_seconds":{bad_num},"text":"画面"}}]}}'
+                    with patch.object(media, "PYTHON", fake_python), patch("subprocess.run", side_effect=fake_subproc_nf):
+                        out = media.analyze(res, src, lambda *a, **k: {"text": raw_vision, "attempts": []}, timeout=60, local_files={"wxv_1": str(cached)})
+                    self.assertEqual(out["media"][0]["processing"]["status"], "failed")
+                    self.assertEqual(out["media"][0]["processing"]["error"], "ValueError")
 
         good = run_with_vision({"summary": "摘要", "observations": [{"time_seconds": 1.0, "text": "展示图表"}]})
         self.assertEqual(good["media"][0]["processing"]["visual"]["status"], "sampled_understood")
