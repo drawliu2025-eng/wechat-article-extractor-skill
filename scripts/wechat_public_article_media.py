@@ -5,6 +5,7 @@ Derived ASR and sampled frames are explicitly partial, never full article succes
 from pathlib import Path
 import html
 import json
+import math
 import re
 import subprocess
 import sys
@@ -142,7 +143,7 @@ def analyze(result,source,runner,timeout=600,max_items=2,local_files=None):
                     for obs in observations:
                         if not isinstance(obs,dict):raise ValueError('INVALID_FRAME_EVIDENCE')
                         t=obs.get('time_seconds')
-                        if isinstance(t,bool) or not isinstance(t,(int,float)) or not any(abs(t-v)<1 for v in times):raise ValueError('INVALID_FRAME_TIMESTAMP')
+                        if isinstance(t,bool) or not isinstance(t,(int,float)) or not math.isfinite(t) or t<0 or not any(abs(t-v)<1 for v in times):raise ValueError('INVALID_FRAME_TIMESTAMP')
                         if not isinstance(obs.get('text'),str) or not obs['text'].strip():raise ValueError('INVALID_FRAME_EVIDENCE')
                     job['visual'].update(status='sampled_understood',summary=vision['summary'],observations=observations,limitations=vision.get('limitations'))
                 job['visual'].pop('sheet',None)

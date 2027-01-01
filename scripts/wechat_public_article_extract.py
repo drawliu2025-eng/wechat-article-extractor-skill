@@ -59,31 +59,43 @@ class DOM(HTMLParser):
         if self._text_cache: self._text_cache.clear()
         self.nodes[self.stack[-1]]['children'].append(value)
     def text(self, idx):
-        if idx < 0: idx += len(self.nodes)
+        n = len(self.nodes)
+        if idx < -n or idx >= n:
+            raise IndexError('node index out of range')
+        if idx < 0:
+            idx += n
         cache = self._text_cache
-        if idx in cache: return cache[idx]
+        if idx in cache:
+            return cache[idx]
         if self.nodes[idx]['tag'] in self.EXCLUDE:
             cache[idx] = ''
             return ''
+        results = {}
         stack = [(idx, False)]
         while stack:
             cur, done = stack.pop()
-            if cur in cache: continue
             if done:
-                cache[cur] = '\n'.join(
-                    cache[c] if isinstance(c, int) else c
+                val = '\n'.join(
+                    results.pop(c) if isinstance(c, int) else c
                     for c in self.nodes[cur]['children']
                 ).strip()
+                if not val:
+                    cache[cur] = ''
+                results[cur] = val
+                continue
+            if cur in cache:
+                results[cur] = ''
                 continue
             node = self.nodes[cur]
             if node['tag'] in self.EXCLUDE:
                 cache[cur] = ''
+                results[cur] = ''
                 continue
             stack.append((cur, True))
             for child in reversed(node['children']):
-                if isinstance(child, int) and child not in cache:
+                if isinstance(child, int):
                     stack.append((child, False))
-        return cache[idx]
+        return results[idx]
     def descendants(self, idx, skip_excluded=False):
         stack = [idx]
         while stack:
@@ -105,66 +117,128 @@ BLOCK = re.compile(
     r'^(?:当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|'
     r'该内容已被发布者删除|该内容已被删除|该文章为付费内容|'
     r'此?内容因违规无法查看|请登录后查看)'
-    r'(?:[，,。.！!：:\s].{0,60}|即可继续访问|链接|全文)?$'
+    r'(?:即可继续访问|链接|全文)?'
+    r'(?:[。！!？?.]*|[，,。.！!？?：:\s].{0,60})$'
 )
 ERROR_CONTAINER_BLOCK = re.compile(
     r'当前环境异常|完成验证后|请在微信客户端打开|访问过于频繁|该内容已被发布者删除|'
     r'该内容已被删除|该文章为付费内容|内容因违规无法查看|请登录后查看|'
     r'链接已过期|系统出错|此内容发送失败无法查看|此帐号已被屏蔽|此帐号已自主注销|该公众号已迁移|涉嫌侵权，无法查看'
 )
-ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错)(?:[，,。.！!：:\s].{0,40})?$')
+ERROR_PAGE_ONLY = re.compile(r'^(?:链接已过期|系统出错)(?:[，,。.！!？?：:\s].{0,40})?$')
 INLINE_TAGS = {'a','abbr','b','cite','code','em','font','i','label','mark','q','s','small','span','strong','sub','sup','u'}
+TITLE_EXCLUDE = DOM.EXCLUDE - {'header'}
 
-def _visible_lines(dom):
-    chunks = []
-    stack = [(0, False, False)]
+def _visible_lines(dom, root=0, exclude=None):
+    skip = dom.EXCLUDE if exclude is None else exclude
+    lines = []
+    buf = []
+    line_quote = False
+    line_title = False
+    def flush():
+        nonlocal line_quote, line_title
+        if buf:
+            text = ''.join(buf).strip()
+            buf.clear()
+            if text:
+                lines.append((text, line_quote, line_title))
+        line_quote = False
+        line_title = False
+    stack = [(root, False, False, False, False)]
     while stack:
-        cur, closing, in_pre = stack.pop()
+        cur, closing, in_pre, in_quote, in_title = stack.pop()
         if closing is None:
-            if not in_pre and ('\n' in cur or '\r' in cur):
-                cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
-            chunks.append(cur)
+            if in_pre:
+                for part in cur.splitlines(keepends=True):
+                    has_nl = part.endswith(('\n', '\r'))
+                    piece = part.rstrip('\r\n')
+                    if piece:
+                        if not buf:
+                            line_quote, line_title = in_quote, in_title
+                        buf.append(piece)
+                    if has_nl:
+                        flush()
+            else:
+                if '\n' in cur or '\r' in cur:
+                    cur = cur.replace('\r\n', ' ').replace('\r', ' ').replace('\n', ' ')
+                if cur:
+                    if not buf:
+                        line_quote, line_title = in_quote, in_title
+                    buf.append(cur)
             continue
         tag = dom.nodes[cur]['tag']
         if closing:
             if tag not in INLINE_TAGS:
-                chunks.append('\n')
+                flush()
             continue
-        if tag in dom.EXCLUDE:
+        if tag in skip:
             continue
         if tag not in INLINE_TAGS:
-            chunks.append('\n')
+            flush()
         child_pre = in_pre or tag == 'pre'
-        stack.append((cur, True, child_pre))
+        child_quote = in_quote or tag == 'blockquote'
+        child_title = in_title or tag == 'title'
+        stack.append((cur, True, child_pre, child_quote, child_title))
         for child in reversed(dom.nodes[cur]['children']):
-            stack.append((child, False, child_pre) if isinstance(child, int) else (child, None, child_pre))
-    raw = ''.join(chunks)
-    if len(raw) > 25000:
-        raw = raw[:20000] + '\n' + raw[-5000:]
-    return [line.strip() for line in raw.splitlines() if line.strip()]
+            stack.append((child, False, child_pre, child_quote, child_title) if isinstance(child, int)
+                         else (child, None, child_pre, child_quote, child_title))
+    flush()
+    return lines
+
+def _script_text(dom):
+    chunks = []
+    stack = [0]
+    while stack:
+        cur = stack.pop()
+        node = dom.nodes[cur]
+        tag = node['tag']
+        if tag in ('template', 'noscript'):
+            continue
+        if tag == 'script':
+            chunks.append(''.join(c for c in node['children'] if isinstance(c, str)))
+            continue
+        for child in reversed(node['children']):
+            if isinstance(child, int):
+                stack.append(child)
+    return '\n'.join(chunks)
 
 def _is_blocked(dom, title, msg_title):
     meta_titles = [t.strip() for t in (title, msg_title) if t and t.strip()]
-    for i in dom.descendants(0, skip_excluded=True):
+    stack = [0]
+    while stack:
+        i = stack.pop()
         node = dom.nodes[i]
-        tag = node['tag']; attrs = node['attrs']
+        tag = node['tag']
+        if tag in TITLE_EXCLUDE:
+            continue
+        attrs = node['attrs']
         node_id = attrs.get('id') or ''
         classes = (attrs.get('class') or '').split()
         if node_id == 'js_global_error_msg' or any(c in ('global_error_msg', 'weui-msg') or c.startswith('weui-msg__') for c in classes):
-            if ERROR_CONTAINER_BLOCK.search(dom.text(i)):
+            joined = '\n'.join(line for line, _, _ in _visible_lines(dom, i, exclude=TITLE_EXCLUDE))
+            if ERROR_CONTAINER_BLOCK.search(joined):
                 return True
         if tag == 'meta' and (attrs.get('property') or attrs.get('name') or '').lower() in ('og:title', 'twitter:title'):
             val = (attrs.get('content') or '').strip()
-            if val: meta_titles.append(val)
+            if val:
+                meta_titles.append(val)
         elif node_id == 'activity-name' or 'rich_media_title' in classes:
-            val = dom.text(i).strip()
-            if val: meta_titles.append(val)
+            val = ' '.join(line for line, _, _ in _visible_lines(dom, i, exclude=TITLE_EXCLUDE)).strip()
+            if val:
+                meta_titles.append(val)
+        for child in reversed(node['children']):
+            if isinstance(child, int):
+                stack.append(child)
     if any(BLOCK.match(t) or ERROR_PAGE_ONLY.match(t) for t in meta_titles):
         return True
     lines = _visible_lines(dom)
-    if any(BLOCK.match(line) for line in lines):
-        return True
-    return len(lines) == 1 and bool(ERROR_PAGE_ONLY.match(lines[0]))
+    has_non_quote_body = any(not in_quote and not in_title for _, in_quote, in_title in lines)
+    for line, in_quote, _ in lines:
+        if in_quote and has_non_quote_body:
+            continue
+        if BLOCK.match(line):
+            return True
+    return len(lines) == 1 and bool(ERROR_PAGE_ONLY.match(lines[0][0]))
 
 def model_runner(prompt, timeout=55, images=None):
     # Existing native provider first; existing authenticated Codex as bounded fallback.
@@ -232,6 +306,30 @@ def _unescape_js_literal(raw):
         raw,
     )
 
+def _decode_js_string(quote, raw):
+    text = None
+    if quote == '"':
+        try:
+            text = json.loads('"' + raw + '"')
+        except json.JSONDecodeError:
+            pass
+    if text is None:
+        normalized = re.sub(
+            r'\\(u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|.)|"',
+            lambda m: '\\"' if m[0] == '"'
+            else ('\\u00' + m[1][1:] if m[1].startswith('x') and len(m[1]) == 3
+                  else (m[0] if m[1] in ('"', '\\', '/', 'b', 'f', 'n', 'r', 't') or (m[1].startswith('u') and len(m[1]) == 5)
+                        else m[1])),
+            raw,
+        )
+        try:
+            text = json.loads('"' + normalized + '"')
+        except json.JSONDecodeError:
+            text = _unescape_js_literal(raw)
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return None
+    return text
+
 def _parse_model_json(raw):
     if not isinstance(raw, str):
         raise ValueError('model_output_not_text')
@@ -282,7 +380,7 @@ def run_generated_tool(plan, dom, candidates, source):
             for name in validated['attributes']:
                 value = attrs.get(name)
                 if isinstance(value, str) and value:
-                    pieces.append(html.unescape(value))
+                    pieces.append(value)
     text = '\n'.join(x for x in pieces if x).strip()
     # A generated tool can normalize transport encoding, never semantic text.
     if validated['decode'] == 'html_entities':
@@ -297,7 +395,8 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
        'status_code':status,'text':'','text_length':0,'images':[],'media':[],
        'model_fallback':{'triggered':False,'status':'not_needed'},'blocker_suspected':False}
     title=next((d.text(i) for i in d.descendants(0, skip_excluded=True) if d.nodes[i]['tag']=='title'),'')
-    msg_title_match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',source,re.S)
+    script_src=_script_text(d)
+    msg_title_match=re.search(r'\bmsg_title\s*=\s*([\'"])(.*?)\1',script_src,re.S)
     msg_title=html.unescape(msg_title_match.group(2)) if msg_title_match else ''
     if not title:
         title=msg_title
@@ -314,15 +413,13 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
         # Parse quoted JS literals without evaluating arbitrary page JavaScript.
         match=re.search(r'\bcontent_noencode\s*=\s*([\'"])((?:\\.|(?!\1).)*?)\1\s*;',source,re.S)
         if match:
-            raw=match.group(2)
-            if match.group(1)=='"':
-                try:
-                    fragment=json.loads('"'+raw+'"')
-                except json.JSONDecodeError:
-                    fragment=_unescape_js_literal(raw)
-            else:
-                fragment=_unescape_js_literal(raw)
-            d=DOM(html.unescape(fragment)); selected=[0]; field='content_noencode'
+            fragment=_decode_js_string(match.group(1), match.group(2))
+            if fragment is not None:
+                d=DOM(html.unescape(fragment))
+                if _is_blocked(d, '', ''):
+                    r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
+                    return r, False
+                selected=[0]; field='content_noencode'
     r['text']='\n'.join(d.text(i) for i in selected).strip()
     if selected and not r['text']:
         # Empty text may still be a real media container; keep it only if it contains media.
@@ -358,7 +455,10 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             media_url=a.get('data-src') or a.get('src') or a.get('data-url')
             if not media_url:
                 media_url=next((d.nodes[j]['attrs'].get('src') for j in d.descendants(i) if d.nodes[j]['tag']=='source'),None)
-            query=urllib.parse.parse_qs(urllib.parse.urlparse(media_url or '').query)
+            try:
+                query=urllib.parse.parse_qs(urllib.parse.urlparse(media_url or '').query)
+            except ValueError:
+                query={}
             media_id=(a.get('vid') or a.get('data-vid') or a.get('data-mpvid') or a.get('voiceid')
                       or a.get('voice_encode_fileid') or a.get('data-id') or a.get('data-exportid')
                       or a.get('data-feedid') or (query.get('vid') or [None])[0])
