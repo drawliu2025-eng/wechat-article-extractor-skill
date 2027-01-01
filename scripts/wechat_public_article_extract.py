@@ -420,7 +420,7 @@ def _is_blocked(dom, title, msg_title, roots=None):
             else:
                 root_tag = dom.nodes[body_root]['tag']
                 in_strong_root = (dom.nodes[body_root]['attrs'].get('id') or '') in ('js_content', 'js_panel_like_title')
-                if tag in ('article', 'main') and not in_strong_root and not (in_quote and root_tag in ('article', 'main')):
+                if tag in ('article', 'main') and not in_strong_root and not (in_quote and child_root != 0):
                     child_root = cur
                 elif not in_quote and tag in ('div', 'section') and not in_strong_root and root_tag not in ('article', 'main'):
                     child_root = cur
@@ -628,7 +628,7 @@ def _extract_page(source, status=200, allow_model=True, runner=None, model_timeo
             fragment=_decode_js_string(match.group(1), match.group(2))
             if fragment is not None:
                 d=DOM(html.unescape(fragment))
-                if _is_blocked(d, '', '', roots=[0]):
+                if _is_blocked(d, '', ''):
                     r.update(content_status='blocked',blocker_suspected=True,error='HTTP_OR_ACCESS_BLOCKED')
                     return r, False
                 selected=[0]; field='content_noencode'
